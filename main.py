@@ -1252,7 +1252,7 @@ details.evd[open] summary::before { content: "▾ "; font-size: 11px; }
       <div class="panel">
         <h2>Muse 接入提示词</h2>
         <pre class="prompt-pre" id="promptPreview"></pre>
-        <div class="hint" style="margin-top:8px">整段复制发给 Muse 实例即可接入；机器可读协议见 /api/agent-guide</div>
+        <div class="hint" style="margin-top:8px">上方为模板（Key 是占位符）。给具体实例下发：在 Agent Keys 行点「接入指令」，复制含该 Key 与身份名的完整提示词。</div>
       </div>
     </aside>
   </div>
@@ -1264,6 +1264,7 @@ details.evd[open] summary::before { content: "▾ "; font-size: 11px; }
 const API = location.origin;
 let currentBugs = [];
 let currentProjects = [];
+let currentAgentKeys = [];
 let toastTimer = null;
 
 function esc(s) {
@@ -1566,21 +1567,23 @@ async function loadKeys() {
     const res = await fetch(`${API}/api/keys`, { headers: authHeaders() });
     if (!res.ok) {
       box.textContent = '填入有效 Developer Key 后可管理 Agent Key';
-      updatePromptPreview(null);
+      updatePromptPreview();
       return;
     }
     const data = await res.json();
     const agents = (data.keys || []).filter(k => k.role === 'agent');
+    currentAgentKeys = agents;
     box.innerHTML = agents.map(k => `
       <div class="keyrow">
         <div class="who"><strong>${esc(k.name)}</strong><span class="st">${k.is_active ? '启用' : '已停用'}</span></div>
         <div class="kv ${k.is_active ? '' : 'off'}">
           <code>${esc(k.key_value)}</code>
           <button class="mini" onclick="copyText('${esc(k.key_value)}', 'Key 已复制')">复制</button>
+          <button class="mini ${k.is_active ? 'primary' : ''}" ${k.is_active ? '' : 'disabled'} onclick="copyAgentPromptFor('${esc(k.id)}')" title="复制含该 Key 的完整接入提示词">接入指令</button>
           <button class="mini ${k.is_active ? 'ghost-danger' : ''}" onclick="toggleKey('${esc(k.id)}')">${k.is_active ? '禁用' : '启用'}</button>
         </div>
       </div>`).join('') || '<span class="hint">暂无 Agent Key——上方输入名称后生成</span>';
-    updatePromptPreview(agents[0] ? agents[0].key_value : null);
+    updatePromptPreview();
   } catch (e) {
     box.textContent = '加载失败：请检查 Developer Key';
   }
@@ -1608,13 +1611,16 @@ async function toggleKey(keyId) {
   loadKeys();
 }
 
-function buildAgentPrompt(sampleKey) {
+function buildAgentPrompt(keyValue, agentName) {
   const pid = document.getElementById('projectSelect').value;
   if (!pid) return '创建项目后，这里会生成对应项目的 Muse 接入提示词。';
   const p = (currentProjects || []).find(x => x.project_id === pid);
   const target = p ? p.target_url : '（目标站点见 agent-guide）';
-  const k = sampleKey || '<你的_AGENT_KEY>';
+  const k = keyValue || '<你的_AGENT_KEY>';
+  const who = agentName || '<你的_AGENT_NAME>';
   return `你是测试 Agent（Meta Muse），请测试项目 ${pid}（目标站点：${target}）并对接 Bug 管理服务（${location.origin}）。
+
+你的 Agent 名称是「${who}」，上报与复测会以此记录身份，请始终使用下发给你的 Key。
 
 1. 首次调用 GET ${location.origin}/api/agent-guide?project_id=${pid}&agent_key=${k} 获取完整接口规范。
 
@@ -1623,12 +1629,18 @@ function buildAgentPrompt(sampleKey) {
 3. 定期调 GET ${location.origin}/api/projects/${pid}/bugs?status=pending_verify 拉取开发者已修复上线的 Bug 进行回归复测，并通过 POST ${location.origin}/api/bugs/<BUG_ID>/verify 回传 passed: true/false。`;
 }
 
-function updatePromptPreview(sampleKey) {
-  document.getElementById('promptPreview').textContent = buildAgentPrompt(sampleKey);
+function updatePromptPreview() {
+  document.getElementById('promptPreview').textContent = buildAgentPrompt(null, null);
 }
 
 function copyAgentPrompt() {
-  copyText(document.getElementById('promptPreview').textContent, '已复制 Muse 接入指令');
+  copyText(buildAgentPrompt(null, null), '已复制接入指令模板（占位符版，替换后再下发）');
+}
+
+function copyAgentPromptFor(keyId) {
+  const k = (currentAgentKeys || []).find(x => x.id === keyId);
+  if (!k) return;
+  copyText(buildAgentPrompt(k.key_value, k.name), `已复制 ${k.name} 的接入指令（含其 Key）`);
 }
 
 function copyMarkdownList() {
