@@ -68,6 +68,12 @@ GET {base_url}/api/agent-guide?project_id=<你的项目ID>&agent_key=agt_xxx
 
 鉴权：请求头 `X-API-Key`（也接受 `Authorization: Bearer <key>`）。
 
+## 角色文档
+
+- **测试 Agent**（Muse 实例，`agt_` Key）：`docs/AGENT_MANUAL.md`——报 Bug、复测闭环
+- **开发 Agent**（编码/运维代理，`dev_` Key）：`docs/DEV_AGENT_MANUAL.md`——修复工作流、项目与 Key 管理
+- 两份均为可直接粘贴的占位符模板（`<PROJECT_ID>` / `<KEY>` / `<DEV_KEY>`）
+
 ## 多项目
 
 所有数据按 `project_id` 隔离。看板右侧「项目」面板可新建项目、维护当前版本与目标地址；
