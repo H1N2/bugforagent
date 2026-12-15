@@ -1,0 +1,86 @@
+# AI Agent Bug & 回归测试管理系统（MVP）
+
+面向 AI Test Agent（Meta Muse 等多实例）与开发者的轻量级 Bug 管理系统。
+Agent 自动测试目标站点并提交结构化 Bug；开发者修复上线后，Bug 自动进入待复测队列；
+Agent 回归复测并回传结果，形成闭环：
+
+```
+Agent 提交 Bug → 开发者修复上线 (fixed) → pending_verify
+    ↑                                    ↓
+reopened (复测打回)  ←  Agent 复测 → verified (闭环)
+```
+
+设计与需求溯源见 `DEV_DOC.md`（原始开发文档）。
+
+## 快速启动
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+- 浏览器打开 `http://127.0.0.1:8000` 进入开发者看板。
+- **首次启动自动建库**（SQLite `bug_mvp.db`），并在终端打印 1 个 Developer Key（`dev_`）和 2 个 Agent Key（`agt_`），请妥善保存。
+- 默认项目 `lengong-905050`（`https://lengong.905050.xyz`），可用 `POST /api/projects` 增加新项目。
+
+## 看板功能
+
+- Developer Key 登录（保存在浏览器 localStorage），多项目切换
+- Bug 列表：按状态 / 级别筛选、关键词搜索、统计概览
+- 操作：开始修复（`in_progress`）、已修复并上线（`fixed` → 自动转 `pending_verify`）、关闭（`closed`）
+- Agent Key 管理：生成 / 启用 / 禁用
+- 一键复制 Muse 接入指令（提示词）与 Markdown 格式 Bug 清单
+
+## Agent 接入
+
+把看板上的"Muse 接入指令"提示词发给测试 Agent 即可；Agent 也可自行拉取完整协议：
+
+```
+GET {base_url}/api/agent-guide?project_id=lengong-905050&agent_key=agt_xxx
+```
+
+核心流程：`POST /api/upload` 上传截图 → `POST /api/projects/{id}/bugs` 提交 Bug →
+定期 `GET .../bugs?status=pending_verify` 拉复测清单 → `POST /api/bugs/{id}/verify` 回传结果。
+
+相同 `fingerprint`（显式指定，或按标题 + 首条日志自动计算）且未关闭的 Bug 会自动合并计次，并追加证据。
+
+## API 速览
+
+| 方法 | 路径 | 鉴权 | 说明 |
+| --- | --- | --- | --- |
+| GET | `/api/agent-guide` | 无 | Agent 接入协议（纯文本） |
+| GET | `/api/projects` | 任意 Key | 项目列表 |
+| POST | `/api/projects` | Developer | 创建项目 |
+| GET | `/api/projects/{id}/summary` | 任意 Key | 状态统计 |
+| POST | `/api/upload` | Agent | 上传截图/附件 |
+| POST | `/api/projects/{id}/bugs` | Agent | 提交 Bug（自动去重合并） |
+| GET | `/api/projects/{id}/bugs` | 任意 Key | 列表（`status`/`severity`/`q`/`format=markdown`） |
+| GET | `/api/bugs/{id}` | 任意 Key | Bug 详情 |
+| PATCH | `/api/bugs/{id}` | Developer | 改状态 / 修复版本 / 修复说明 |
+| POST | `/api/bugs/{id}/verify` | Agent | 复测结论（passed → verified/reopened） |
+| GET | `/api/keys` | Developer | Key 列表 |
+| POST | `/api/keys/agent` | Developer | 生成 Agent Key |
+| PATCH | `/api/keys/{id}/toggle` | Developer | 启用/禁用 Agent Key |
+
+鉴权：请求头 `X-API-Key`（也接受 `Authorization: Bearer <key>`）。
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `BUG_MVP_DB` | `<目录>/bug_mvp.db` | SQLite 数据库路径 |
+| `BUG_MVP_UPLOAD_DIR` | `<目录>/uploads` | 截图/附件目录 |
+
+## 部署到 VPS（Linux）
+
+```bash
+pip install -r requirements.txt
+nohup uvicorn main:app --host 0.0.0.0 --port 8000 > server.log 2>&1 &
+```
+
+建议前置 Nginx/Caddy 做 HTTPS 反代；密钥通过 SSH 登录服务器查看首次启动日志获取。
+
+## 后续迭代方向
+
+见 `DEV_DOC.md` 第四节：Webhook 推送、修复任务打包、`bug_events` 审计日志。

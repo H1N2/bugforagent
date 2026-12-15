@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 运行时数据（本地生成，不入库）
+bug_mvp.db
+bug_mvp.db-wal
+bug_mvp.db-shm
+uploads/
+server*.log
+
+# 环境与密钥
+.env
