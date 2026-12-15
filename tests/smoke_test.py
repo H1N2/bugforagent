@@ -8,7 +8,11 @@
 
 API 层只依赖 X-API-Key（不需要 Basic Auth）；--basic-auth 仅用于第 19 步的看板门禁检查
 （生产 Caddy 对 / 有 Basic Auth，本地直跑 uvicorn 无门禁时该步自动降级为仅验 API）。
-注意：会创建 smoke-second 测试项目与 smoke-worker-2 测试 Key（预期残留）。
+注意：会创建 smoke-second 测试项目与 smoke-worker-2 测试 Key，并在主项目留下
+fingerprint 前缀为 smoke- 的测试 Bug（预期残留）。
+
+清理残留必须用精确匹配（deploy/cleanup_smoke.py），**严禁无差别 DELETE**——
+2026-12-15 曾因此误删真实数据（详见 deploy/forensic_wal_scan.py 头注）。
 仅用标准库（urllib），无第三方依赖。
 """
 
