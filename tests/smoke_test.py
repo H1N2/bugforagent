@@ -1,4 +1,4 @@
-"""冒烟测试：闭环 + 多项目 + Agent 认领/队列/分页，共 17 步。
+"""冒烟测试：闭环 + 多项目 + Agent 认领/队列/分页，共 18 步。
 
 前提：服务已启动。用法：
 
@@ -21,12 +21,14 @@ import urllib.request
 def call(method: str, url: str, key: str | None = None, payload=None, expect: int = 200,
          basic_auth: str | None = None):
     """发起请求并断言状态码；网络级错误（非 HTTP 状态错误）自动重试 3 次——
-    走代理链路时偶发 TLS 抖动，重试可自愈。"""
+    走代理链路时偶发 TLS 抖动 / 读超时 / 连接重置，重试可自愈。
+    注意 OSError 覆盖 socket.timeout(TimeoutError) 与 ConnectionResetError；
+    HTTPError 属 URLError 子类，已在 _call_once 内部处理，不会进到这里。"""
     last_err: Exception | None = None
     for attempt in range(3):
         try:
             return _call_once(method, url, key, payload, expect, basic_auth)
-        except urllib.error.URLError as e:  # 网络层错误（DNS/TLS/连接重置），非 HTTP 状态码
+        except (urllib.error.URLError, OSError) as e:
             last_err = e
             time.sleep(1.5 * (attempt + 1))
     raise SystemExit(f"网络错误（已重试 3 次）: {method} {url} -> {last_err}")
@@ -45,7 +47,7 @@ def _call_once(method: str, url: str, key: str | None, payload, expect: int,
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, data=data, timeout=10) as resp:
+        with urllib.request.urlopen(req, data=data, timeout=25) as resp:
             body = resp.read().decode("utf-8")
             status = resp.status
     except urllib.error.HTTPError as e:
@@ -228,7 +230,24 @@ def main() -> None:
     assert "复测简报" in brief
     print("[17] 分页/slim/unclaimed/复测简报 OK: total =", page["total"])
 
-    print("\n全部通过：闭环 + 多项目 + 认领/队列/分页（17 步）")
+    # 18. 站点门禁凭据配置（接入指令自动携带 Basic Auth）；测后还原原值
+    orig = call("GET", f"{base}/api/config/site-gate", key=dev, basic_auth=auth)
+    call("PUT", f"{base}/api/config/site-gate", key=dev,
+         payload={"user": "smoke-gate", "password": "smoke-gate-pw"}, expect=200, basic_auth=auth)
+    got = call("GET", f"{base}/api/config/site-gate", key=dev, basic_auth=auth)
+    assert got["configured"] and got["user"] == "smoke-gate"
+    call("GET", f"{base}/api/config/site-gate", key=agt, expect=403, basic_auth=auth)  # Agent 无权读写
+    if orig["configured"]:
+        call("PUT", f"{base}/api/config/site-gate", key=dev,
+             payload={"user": orig["user"], "password": orig["password"]}, expect=200, basic_auth=auth)
+    else:
+        call("PUT", f"{base}/api/config/site-gate", key=dev,
+             payload={"user": "", "password": ""}, expect=200, basic_auth=auth)
+    back = call("GET", f"{base}/api/config/site-gate", key=dev, basic_auth=auth)
+    assert back["configured"] == orig["configured"] and back["user"] == orig["user"]
+    print("[18] 站点门禁凭据配置/权限/还原 OK")
+
+    print("\n全部通过：闭环 + 多项目 + 认领/队列/分页/门禁配置（18 步）")
 
 
 if __name__ == "__main__":

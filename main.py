@@ -112,6 +112,11 @@ def init_db() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_bugs_project_status ON bugs(project_id, status);
             CREATE INDEX IF NOT EXISTS idx_bugs_fingerprint ON bugs(project_id, fingerprint);
+
+            CREATE TABLE IF NOT EXISTS config (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             """
         )
 
@@ -249,6 +254,11 @@ class BugVerify(BaseModel):
 
 class AgentKeyCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
+
+
+class SiteGateConfig(BaseModel):
+    user: str = Field(default="", max_length=80)
+    password: str = Field(default="", max_length=120)
 
 
 def compute_fingerprint(project_id: str, payload: BugCreate) -> str:
@@ -634,6 +644,34 @@ def toggle_key(key_id: str, _: AuthPrincipal = Depends(require_developer)) -> di
             (key_id,),
         ).fetchone()
     return {"key": dict(updated)}
+
+
+@app.get("/api/config/site-gate")
+def get_site_gate(_: AuthPrincipal = Depends(require_developer)) -> dict[str, Any]:
+    """站点 Basic Auth 门禁凭据（仅供开发者查看，接入指令自动携带）。"""
+    with get_conn() as conn:
+        rows = {r["key"]: r["value"] for r in conn.execute(
+            "SELECT key, value FROM config WHERE key IN ('basic_auth_user', 'basic_auth_password')"
+        ).fetchall()}
+    configured = bool(rows.get("basic_auth_user") and rows.get("basic_auth_password"))
+    return {"configured": configured, "user": rows.get("basic_auth_user", ""), "password": rows.get("basic_auth_password", "")}
+
+
+@app.put("/api/config/site-gate")
+def set_site_gate(payload: SiteGateConfig, _: AuthPrincipal = Depends(require_developer)) -> dict[str, Any]:
+    user, password = payload.user.strip(), payload.password
+    with get_conn() as conn:
+        if user and password:
+            for k, v in (("basic_auth_user", user), ("basic_auth_password", password)):
+                conn.execute(
+                    "INSERT INTO config (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (k, v),
+                )
+            return {"configured": True, "user": user}
+        # 置空即清除配置
+        conn.execute("DELETE FROM config WHERE key IN ('basic_auth_user', 'basic_auth_password')")
+    return {"configured": False}
 
 
 # ==================== 截图上传与 Bug 流转 ====================
@@ -1229,6 +1267,16 @@ details.evd[open] summary::before { content: "▾ "; font-size: 11px; }
 
     <aside>
       <div class="panel">
+        <h2>站点门禁（Basic Auth）</h2>
+        <div class="proj-form">
+          <input id="gateUser" placeholder="用户名，如 bugadmin" />
+          <input id="gatePass" placeholder="站点口令" />
+          <button class="primary full" onclick="saveSiteGate()">保存门禁凭据</button>
+        </div>
+        <div id="gateStatus" class="hint" style="margin-top:8px">保存后，接入指令会自动携带 Basic Auth——Agent 才能通过 401 门禁</div>
+      </div>
+
+      <div class="panel">
         <h2>项目</h2>
         <div class="proj-form">
           <input id="newProjectId" class="full" placeholder="项目 ID，如 my-game-001" />
@@ -1265,6 +1313,7 @@ const API = location.origin;
 let currentBugs = [];
 let currentProjects = [];
 let currentAgentKeys = [];
+let currentGate = {};
 let toastTimer = null;
 
 function esc(s) {
@@ -1618,9 +1667,18 @@ function buildAgentPrompt(keyValue, agentName) {
   const target = p ? p.target_url : '（目标站点见 agent-guide）';
   const k = keyValue || '<你的_AGENT_KEY>';
   const who = agentName || '<你的_AGENT_NAME>';
+  const g = currentGate || {};
+  const gateReady = g.configured && g.user && g.password;
+  const gateBlock = gateReady
+    ? `【鉴权·两层缺一不可】所有请求（包括第 1 步）都要同时携带：
+- HTTP Basic 认证：用户名 ${g.user}，密码 ${g.password}（curl 等价 -u "${g.user}:${g.password}"）。缺失时会收到 401 且响应体为空——如果之前遇到空响应体的 401，就是缺了这一层。
+- X-API-Key 请求头：${k}。缺失或错误时会收到 401，但响应体是 JSON（{"detail": ...}）。`
+    : `【鉴权·两层缺一不可】站点 Basic Auth 凭据尚未在开发者看板配置：所有请求需带 HTTP Basic（口令向管理员索取）与 X-API-Key 请求头 ${k}。缺 Basic 会收到 401 且响应体为空。`;
   return `你是测试 Agent（Meta Muse），请测试项目 ${pid}（目标站点：${target}）并对接 Bug 管理服务（${location.origin}）。
 
 你的 Agent 名称是「${who}」，上报与复测会以此记录身份，请始终使用下发给你的 Key。
+
+${gateBlock}
 
 1. 首次调用 GET ${location.origin}/api/agent-guide?project_id=${pid}&agent_key=${k} 获取完整接口规范。
 
@@ -1650,9 +1708,45 @@ function copyMarkdownList() {
   copyText(`# ${pid} Bug 清单\n\n` + lines.join('\n'), '已复制 Markdown 清单');
 }
 
+function renderGate() {
+  const g = currentGate || {};
+  const u = document.getElementById('gateUser'), pw = document.getElementById('gatePass');
+  if (!u || !pw) return;
+  u.value = g.user || '';
+  pw.value = g.password || '';
+  document.getElementById('gateStatus').textContent = g.configured
+    ? '已配置：接入指令会自动携带 Basic Auth（含诊断说明）'
+    : '未配置：接入指令只含占位提示，Agent 会被 401 门禁挡住';
+}
+
+async function loadSiteGate() {
+  try {
+    const res = await fetch(`${API}/api/config/site-gate`, { headers: authHeaders() });
+    currentGate = res.ok ? await res.json() : {};
+  } catch (e) {
+    currentGate = {};
+  }
+  renderGate();
+  updatePromptPreview();  // 门禁凭据到位后重渲染，接入指令才能带上 Basic Auth
+}
+
+async function saveSiteGate() {
+  const user = document.getElementById('gateUser').value.trim();
+  const password = document.getElementById('gatePass').value;
+  if (!user || !password) { toast('用户名与口令都要填（留空保存=清除配置）'); return; }
+  const res = await fetch(`${API}/api/config/site-gate`, {
+    method: 'PUT',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ user, password })
+  });
+  if (!res.ok) { toast('保存失败：检查 Developer Key'); return; }
+  toast('门禁凭据已保存，接入指令已更新');
+  loadSiteGate();
+}
+
 async function refreshAll() {
   await loadProjects();
-  await Promise.all([loadBugs(), loadSummary(), loadKeys()]);
+  await Promise.all([loadBugs(), loadSummary(), loadKeys(), loadSiteGate()]);
 }
 
 (() => {
