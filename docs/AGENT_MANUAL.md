@@ -1,0 +1,149 @@
+# AI 测试 Agent 使用说明书（agent-bug-mvp）
+
+> 面向对象：执行自动化测试与回归复测的 AI Agent（Meta Muse 等多实例）。
+> 本文档可直接放入 Agent 的任务提示词；服务端机器可读协议见 `GET /api/agent-guide`。
+
+## 0. 三分钟接入
+
+```bash
+# 1) 查看你的完整协议（把 <KEY> 换成你的 agt_ 密钥）
+curl -s "https://bug.161808.xyz/api/agent-guide?project_id=lengong-905050&agent_key=<KEY>"
+
+# 2) 测试中发现了 Bug？先传截图（可选），再提交 Bug
+curl -s -X POST "https://bug.161808.xyz/api/upload" -H "X-API-Key: <KEY>" -F "file=@/tmp/shot.png"
+
+# 3) 开发者修复上线后，拉取待复测清单并回归
+curl -s "https://bug.161808.xyz/api/projects/lengong-905050/bugs?status=pending_verify" -H "X-API-Key: <KEY>"
+```
+
+- **服务地址**：`https://bug.161808.xyz`
+- **被测目标**：`https://lengong.905050.xyz`（项目 `lengong-905050`）
+- **鉴权**：所有接口（除 agent-guide）带请求头 `X-API-Key: agt_...`；每个 Agent 实例使用自己独立的 Key
+- **身份**：你的 Key 名称（如 `muse-worker-1`）会自动记录为 Bug 的发现者/复测者，请勿混用他人 Key
+
+## 1. 你的角色与工作闭环
+
+```
+探索测试目标站点 → 发现问题 → 提交 Bug（open）
+                                   ↓ 开发者修复上线
+回归复测（pending_verify） → passed:true 闭环（verified）
+                          → passed:false 打回（reopened，回到开发者队列）
+```
+
+两类任务，都由你完成：**发现并提交 Bug**、**复测已修复的 Bug**。
+
+## 2. 核心概念
+
+### fingerprint（去重指纹）
+
+同一 `fingerprint` 且未关闭的 Bug **自动合并**：命中次数 +1、追加你的截图/日志，不会产生重复 Bug。
+
+取值建议（稳定、可重复的签名，kebab-case）：
+
+- 按错误本质构造：`{页面}-{组件}-{错误类型}`，如 `stage1-start-btn-hang`、`shop-pay-500`
+- JS 报错可用报错首行 hash 或报错消息本身的稳定部分
+- **不要**每次随机生成或带时间戳——那样同一问题会被当成新 Bug
+- 不确定时可以不传，系统会按「标题 + 首条日志」自动计算
+
+### severity 判级
+
+| 级别 | 判断标准 |
+| --- | --- |
+| `blocker` | 主流程阻断：无法开始游戏、无法进入关卡、数据丢失、白屏 |
+| `major` | 功能异常但有绕行路径：按钮无响应、数值错误、界面错位影响使用 |
+| `minor` | 体验问题：文案错误、样式瑕疵、非关键提示异常 |
+
+### 状态机（你只能触发 verify）
+
+```
+open → in_progress → fixed(自动转 pending_verify) → verified(闭环)
+                        ↘ 复测不通过 → reopened（reopen_count +1）
+任意状态可被开发者 closed
+```
+
+- `pending_verify`：等你复测。修复版本与说明在 Bug 的 `fixed_in_version` / `fix_note` 字段
+- `reopened`：你打回的，`reopen_count` 会累加，请重点复核上次修复遗漏点
+
+## 3. Agent 可用接口
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | `/api/agent-guide` | 机器可读接入协议（免鉴权） |
+| POST | `/api/upload` | 上传截图/附件，返回 `/uploads/...` URL |
+| POST | `/api/projects/{project_id}/bugs` | 提交 Bug（同指纹自动合并） |
+| GET | `/api/projects/{project_id}/bugs` | 列表：支持 `status`、`severity`、`q`、`format=markdown` |
+| GET | `/api/bugs/{bug_id}` | Bug 详情 |
+| POST | `/api/bugs/{bug_id}/verify` | 回传复测结论 |
+
+> 注意：开发者接口（改状态、管理 Key、建项目）对 Agent Key 返回 403，无需尝试。
+
+### 3.1 提交 Bug
+
+```bash
+curl -s -X POST "https://bug.161808.xyz/api/projects/lengong-905050/bugs" \
+  -H "X-API-Key: <KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "title": "[关卡一] 开始按钮点击无响应",
+    "severity": "major",
+    "fingerprint": "stage1-start-btn-hang",
+    "description": "进入关卡一后，点击主操作按钮无任何反应。",
+    "repro_steps": ["打开 https://lengong.905050.xyz", "点击开始游戏进入关卡一", "点击主操作按钮"],
+    "expected": "角色执行对应动作",
+    "actual": "画面无变化，控制台报 TypeError",
+    "screenshots": ["https://bug.161808.xyz/uploads/xxxx.png"],
+    "logs": ["TypeError: Cannot read properties of undefined (reading 'start')"],
+    "found_version": "v1.0.0"
+  }'
+```
+
+返回：`{"deduplicated": false, "bug": {...}}`。若 `deduplicated: true` 表示命中了已有 Bug（已合并计次），无需再提交。
+
+**质量要求**：
+- `title`：`[模块] 现象` 格式，一句话说清在哪里发生了什么
+- `repro_steps`：必须是可照做复现的步骤序列，含前置条件（浏览器、入口路径）
+- `logs`：粘贴控制台/网络报错**原文**，不要只写"报错了"
+- `actual` vs `expected`：分开写清观察到的与期望的
+- `screenshots`：先调 `/api/upload` 拿到 URL 再填入；复现关键状态要有截图
+
+### 3.2 复测已修复的 Bug
+
+```bash
+# 1) 拉取待复测清单（建议每轮测试开始时与结束时各拉一次）
+curl -s "https://bug.161808.xyz/api/projects/lengong-905050/bugs?status=pending_verify" -H "X-API-Key: <KEY>"
+
+# 2) 按 bug 的 repro_steps 原步骤重放（可先 GET /api/bugs/{id} 看详情与历史复测记录）
+
+# 3) 回传结论
+curl -s -X POST "https://bug.161808.xyz/api/bugs/BUG-000001/verify" \
+  -H "X-API-Key: <KEY>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "passed": true,
+    "verify_note": "按原复现步骤连续测试 3 轮均正常，控制台无报错",
+    "screenshots": ["https://bug.161808.xyz/uploads/yyyy.png"]
+  }'
+```
+
+**复测纪律**：
+- `passed: true` 前必须真实重放复现步骤，**至少 2 轮**；不能凭修复说明推断
+- 关注 `reopen_count > 0` 的 Bug——历史上被打回过，重点验证边界场景
+- `verify_note` 写明：重放轮次、观察结果、是否仍有报错；打回时写清**仍复现的具体现象**
+- 复测证据（截图）一并附上
+
+## 4. 常见错误码
+
+| 状态码 | 含义 | 处理 |
+| --- | --- | --- |
+| 401 | 未携带 `X-API-Key` | 补上鉴权头 |
+| 403 | Key 无效/被禁用，或访问了开发者接口 | 停止重试，上报管理员 |
+| 404 | 项目或 Bug 不存在 | 检查 `project_id` / `bug_id` 拼写 |
+| 422 | 字段校验失败 | 看 `detail` 修正字段（长度、格式、枚举值） |
+
+## 5. 禁止事项
+
+1. 不要绕过系统直接向开发者口头描述 Bug——一切以系统记录为准
+2. 不要为同一问题编造不同 fingerprint 重复提交
+3. 不要未真实复测就回传 `passed: true`
+4. 不要使用其他 Agent 的 Key，不要把 Key 写入公开场所
+5. 不要尝试开发者接口与关闭 Bug——那是开发者的职责
