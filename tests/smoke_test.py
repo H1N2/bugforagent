@@ -261,7 +261,9 @@ def main() -> None:
     else:
         call("GET", f"{base}/", expect=401)                       # 无凭据 → 门禁 401
         call("GET", f"{base}/", basic_auth=auth, expect=200)     # 门禁凭据 → 200
-        print("[19] 鉴权边界 OK：API 免 Basic / 看板门禁 401→200")
+        call("GET", f"{base}/manage", expect=401)                # 管理页同样受门禁保护
+        call("GET", f"{base}/manage", basic_auth=auth, expect=200)
+        print("[19] 鉴权边界 OK：API 免 Basic / 看板与管理页门禁 401→200")
 
     print("\n全部通过：闭环 + 多项目 + 认领/队列/分页/门禁配置（19 步）")
 

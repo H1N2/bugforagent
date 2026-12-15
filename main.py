@@ -1066,13 +1066,7 @@ def agent_tasks(
 
 # ==================== 单页开发者看板 ====================
 
-DASHBOARD_HTML = r"""<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bug 工作台</title>
-<style>
+_COMMON_CSS = r"""<style>
 :root {
   --bg: #f2f4f7; --surface: #ffffff; --surface-2: #f6f8fa;
   --border: #dfe4ea; --border-strong: #c9d0d9;
@@ -1152,8 +1146,7 @@ input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-v
 .count-label { margin-left: auto; color: var(--ink-3); font-size: 12.5px; font-family: var(--mono); }
 
 /* 主区 */
-.split { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; align-items: start; }
-@media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
+.panel-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; align-items: start; }
 .ledger { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; min-height: 60px; }
 .ledger-empty { padding: 30px 16px; color: var(--ink-3); font-size: 13px; text-align: center; }
 .bug { padding: 13px 16px 14px; border-top: 1px solid var(--border); }
@@ -1219,7 +1212,15 @@ details.evd[open] summary::before { content: "▾ "; font-size: 11px; }
 .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(8px); max-width: 80vw; background: var(--ink); color: var(--bg); font-size: 12.5px; padding: 7px 14px; border-radius: 8px; opacity: 0; pointer-events: none; transition: opacity .18s ease, transform .18s ease; z-index: 9; }
 .toast.show { opacity: .97; transform: translateX(-50%) translateY(0); }
 @media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
-</style>
+</style>"""
+
+DASHBOARD_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bug 工作台</title>
+<!--STYLE-->
 </head>
 <body>
 <div class="wrap">
@@ -1232,7 +1233,7 @@ details.evd[open] summary::before { content: "▾ "; font-size: 11px; }
     <select id="projectSelect" style="max-width:320px"></select>
     <button onclick="refreshAll()">刷新</button>
     <button onclick="copyMarkdownList()">复制 Markdown 清单</button>
-    <button class="primary" onclick="copyAgentPrompt()">复制 Muse 接入指令</button>
+    <button onclick="location.href='/manage'">管理</button>
   </header>
 
   <section class="pipeline" aria-label="Bug 流水线">
@@ -1262,49 +1263,7 @@ details.evd[open] summary::before { content: "▾ "; font-size: 11px; }
     <span class="count-label" id="bugCountLabel"></span>
   </div>
 
-  <div class="split">
-    <section class="ledger" id="bugList" aria-label="Bug 列表"><div class="ledger-empty">填入 Developer Key 后加载</div></section>
-
-    <aside>
-      <div class="panel">
-        <h2>看板门禁（仅浏览器）</h2>
-        <div class="proj-form">
-          <input id="gateUser" placeholder="用户名，如 bugadmin" />
-          <input id="gatePass" placeholder="看板口令" />
-          <button class="primary full" onclick="saveSiteGate()">保存门禁凭据</button>
-        </div>
-        <div id="gateStatus" class="hint" style="margin-top:8px">仅保护浏览器打开的看板页面（/）；API 与 Agent 不使用此凭据</div>
-      </div>
-
-      <div class="panel">
-        <h2>项目</h2>
-        <div class="proj-form">
-          <input id="newProjectId" class="full" placeholder="项目 ID，如 my-game-001" />
-          <input id="newProjectName" placeholder="项目名称" />
-          <input id="newProjectUrl" placeholder="目标站点 https://…" />
-          <input id="newProjectVersion" placeholder="当前版本，默认 v1.0.0" class="full" />
-          <button class="primary full" onclick="createProject()">新建项目</button>
-        </div>
-        <div id="projectListBox" class="hint" style="margin-top:10px">填入 Developer Key 后可管理</div>
-      </div>
-
-      <div class="panel">
-        <h2>Agent Keys</h2>
-        <div class="toolbar" style="margin-bottom:10px">
-          <input id="newAgentName" placeholder="新 Agent 名称，如 muse-worker-6" style="flex:1;min-width:150px" />
-          <button class="primary" onclick="createAgentKey()">生成</button>
-        </div>
-        <div id="agentKeysBox" class="hint">填入 Developer Key 后可查看与管理</div>
-        <div class="hint" style="margin-top:8px">「接入指令」按上方所选项目生成——下发前先切好项目</div>
-      </div>
-
-      <div class="panel">
-        <h2>Muse 接入提示词 <span id="promptProjectTag" style="font-weight:400;color:var(--ink-3);font-size:12px"></span></h2>
-        <pre class="prompt-pre" id="promptPreview"></pre>
-        <div class="hint" style="margin-top:8px">按<b>上方所选项目</b>生成（Key 是占位符）。给具体实例下发：在 Agent Keys 行点「接入指令」，复制含该 Key 与身份名的完整提示词。</div>
-      </div>
-    </aside>
-  </div>
+  <section class="ledger" id="bugList" aria-label="Bug 列表"><div class="ledger-empty">填入 Developer Key 后加载</div></section>
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -1313,8 +1272,6 @@ details.evd[open] summary::before { content: "▾ "; font-size: 11px; }
 const API = location.origin;
 let currentBugs = [];
 let currentProjects = [];
-let currentAgentKeys = [];
-let currentGate = {};
 let toastTimer = null;
 
 function esc(s) {
@@ -1366,10 +1323,9 @@ async function loadProjects() {
   sel.onchange = () => {
     saveLocal('mvp_project', sel.value);
     updateTarget();
-    Promise.all([loadBugs(), loadSummary(), loadKeys()]);
+    Promise.all([loadBugs(), loadSummary()]);
   };
   updateTarget();
-  renderProjects();
 }
 
 function updateTarget() {
@@ -1387,71 +1343,6 @@ function updateTarget() {
     el.hidden = true;
     ph.hidden = false;
   }
-}
-
-function renderProjects() {
-  const box = document.getElementById('projectListBox');
-  box.innerHTML = (currentProjects || []).map(p => `
-    <div class="projrow">
-      <div class="who"><strong>${esc(p.name)}</strong><span class="st">${esc(p.project_id)}</span></div>
-      <div class="projline"><span class="num">${p.bug_total || 0}</span> 条 Bug，待修 <span class="num ${Number(p.to_fix) > 0 ? 'warn' : ''}">${p.to_fix || 0}</span>，待复测 <span class="num">${p.pending_verify || 0}</span></div>
-      <div class="projline">目标 <a href="${esc(p.target_url)}" target="_blank" rel="noopener">${esc(String(p.target_url).replace(/^https?:\/\//, ''))}</a></div>
-      <div class="kv">
-        <input class="ver-input" id="ver-${esc(p.project_id)}" value="${esc(p.current_version || '')}" placeholder="版本" aria-label="当前版本" />
-        <button class="mini" onclick="saveVersion('${esc(p.project_id)}')">存版本</button>
-        <button class="mini" onclick="editTarget('${esc(p.project_id)}')">改目标</button>
-      </div>
-    </div>`).join('') || '<span class="hint">还没有项目——用上方表单创建第一个</span>';
-}
-
-function createProject() {
-  const pid = document.getElementById('newProjectId').value.trim();
-  const name = document.getElementById('newProjectName').value.trim();
-  const url = document.getElementById('newProjectUrl').value.trim();
-  const version = document.getElementById('newProjectVersion').value.trim();
-  if (!pid || !name || !url) { toast('项目 ID、名称、目标站点都要填'); return; }
-  fetch(`${API}/api/projects`, {
-    method: 'POST',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ project_id: pid, name, target_url: url, current_version: version || 'v1.0.0' })
-  }).then(async res => {
-    if (!res.ok) {
-      const detail = (await res.json().catch(() => ({}))).detail;
-      toast(detail || '创建失败：检查 Developer Key');
-      return;
-    }
-    ['newProjectId', 'newProjectName', 'newProjectUrl', 'newProjectVersion'].forEach(id => document.getElementById(id).value = '');
-    toast('项目已创建：' + pid);
-    await loadProjects();
-    document.getElementById('projectSelect').value = pid;
-    saveLocal('mvp_project', pid);
-    updateTarget();
-    await Promise.all([loadBugs(), loadSummary(), loadKeys()]);
-  });
-}
-
-async function patchProject(pid, payload) {
-  const res = await fetch(`${API}/api/projects/${encodeURIComponent(pid)}`, {
-    method: 'PATCH',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(payload)
-  });
-  if (!res.ok) { toast('更新失败：检查 Developer Key'); return; }
-  toast('项目已更新');
-  await refreshAll();
-}
-
-function saveVersion(pid) {
-  const input = document.getElementById('ver-' + pid);
-  if (!input || !input.value.trim()) { toast('版本号不能为空'); return; }
-  patchProject(pid, { current_version: input.value.trim() });
-}
-
-function editTarget(pid) {
-  const p = (currentProjects || []).find(x => x.project_id === pid);
-  const v = prompt('新目标站点地址：', (p && p.target_url) || 'https://');
-  if (!v || (p && v === p.target_url)) return;
-  patchProject(pid, { target_url: v.trim() });
 }
 
 async function loadSummary() {
@@ -1512,7 +1403,7 @@ async function loadBugs() {
   if (!pid) {
     currentBugs = [];
     document.getElementById('bugCountLabel').textContent = '';
-    document.getElementById('bugList').innerHTML = '<div class="ledger-empty">先在右侧「项目」面板创建第一个项目</div>';
+    document.getElementById('bugList').innerHTML = '<div class="ledger-empty">先在「管理」页创建第一个项目</div>';
     syncLegendPressed();
     return;
   }
@@ -1611,13 +1502,263 @@ function closeBug(bugId) {
   patchBug(bugId, 'closed');
 }
 
+function copyMarkdownList() {
+  const pid = document.getElementById('projectSelect').value;
+  if (!pid) { toast('先选择一个项目'); return; }
+  const lines = currentBugs.map(b => `- **[${b.id}]** (${b.severity}/${b.status}) ${b.title} — ${b.actual || b.description || ''}`);
+  copyText(`# ${pid} Bug 清单\n\n` + lines.join('\n'), '已复制 Markdown 清单');
+}
+
+async function refreshAll() {
+  await loadProjects();
+  await Promise.all([loadBugs(), loadSummary()]);
+}
+
+(() => {
+  const saved = readLocal('mvp_dev_key');
+  if (saved) document.getElementById('devKeyInput').value = saved;
+  document.getElementById('devKeyInput').addEventListener('change', () => {
+    saveLocal('mvp_dev_key', document.getElementById('devKeyInput').value.trim());
+    refreshAll();
+  });
+  refreshAll();
+})();
+</script>
+</body>
+</html>
+"""
+
+MANAGE_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>系统管理 · agent-bug-mvp</title>
+<!--STYLE-->
+</head>
+<body>
+<div class="wrap">
+  <header class="topbar">
+    <div class="brand">
+      <h1>系统管理</h1>
+      <span class="target"><a href="/">← 返回 Bug 清单</a></span>
+    </div>
+    <input id="devKeyInput" type="password" placeholder="dev_ 密钥" style="width:220px" />
+    <select id="projectSelect" style="max-width:320px"></select>
+    <button onclick="refreshAll()">刷新</button>
+  </header>
+
+  <div class="hint" style="margin:12px 2px">以下面板需要 Developer Key；Muse 接入提示词按上方所选项目生成。</div>
+
+  <div class="panel-grid">
+    <div class="panel">
+      <h2>看板门禁（仅浏览器）</h2>
+      <div class="proj-form">
+        <input id="gateUser" placeholder="用户名，如 bugadmin" />
+        <input id="gatePass" placeholder="看板口令" />
+        <button class="primary full" onclick="saveSiteGate()">保存门禁凭据</button>
+      </div>
+      <div id="gateStatus" class="hint" style="margin-top:8px">仅保护浏览器打开的看板页面（/ 与 /manage）；API 与 Agent 不使用此凭据</div>
+    </div>
+
+    <div class="panel">
+      <h2>项目</h2>
+      <div class="proj-form">
+        <input id="newProjectId" class="full" placeholder="项目 ID，如 my-game-001" />
+        <input id="newProjectName" placeholder="项目名称" />
+        <input id="newProjectUrl" placeholder="目标站点 https://…" />
+        <input id="newProjectVersion" placeholder="当前版本，默认 v1.0.0" class="full" />
+        <button class="primary full" onclick="createProject()">新建项目</button>
+      </div>
+      <div id="projectListBox" class="hint" style="margin-top:10px">填入 Developer Key 后可管理</div>
+    </div>
+
+    <div class="panel">
+      <h2>Agent Keys</h2>
+      <div class="toolbar" style="margin-bottom:10px">
+        <input id="newAgentName" placeholder="新 Agent 名称，如 muse-worker-6" style="flex:1;min-width:150px" />
+        <button class="primary" onclick="createAgentKey()">生成</button>
+      </div>
+      <div id="agentKeysBox" class="hint">填入 Developer Key 后可查看与管理</div>
+      <div class="hint" style="margin-top:8px">「接入指令」按上方所选项目生成——下发前先切好项目</div>
+    </div>
+
+    <div class="panel">
+      <h2>Muse 接入提示词 <span id="promptProjectTag" style="font-weight:400;color:var(--ink-3);font-size:12px"></span></h2>
+      <pre class="prompt-pre" id="promptPreview"></pre>
+      <div class="hint" style="margin-top:8px">
+        <button class="mini" onclick="copyAgentPrompt()">复制模板（占位符版）</button>
+        给具体实例下发：在 Agent Keys 行点「接入指令」，复制含该 Key 与身份名的完整提示词。
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+const API = location.origin;
+let currentProjects = [];
+let currentAgentKeys = [];
+let currentGate = {};
+let toastTimer = null;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function authHeaders(extra = {}) {
+  const key = document.getElementById('devKeyInput').value.trim();
+  return Object.assign({ 'X-API-Key': key }, extra);
+}
+
+function saveLocal(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+function readLocal(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 1800);
+}
+
+function copyText(text, okMsg) {
+  navigator.clipboard.writeText(text).then(() => toast(okMsg), () => toast('复制失败'));
+}
+
+async function loadProjects() {
+  const sel = document.getElementById('projectSelect');
+  try {
+    const res = await fetch(`${API}/api/projects`, { headers: authHeaders() });
+    if (!res.ok) throw new Error('auth');
+    const data = await res.json();
+    currentProjects = data.projects || [];
+    sel.innerHTML = currentProjects.length
+      ? currentProjects.map(p => `<option value="${esc(p.project_id)}" title="${esc(p.project_id)}">${esc(p.name)} · 待修 ${p.to_fix || 0}</option>`).join('')
+      : `<option value="">（无项目）</option>`;
+    const saved = readLocal('mvp_project');
+    if (saved && [...sel.options].some(o => o.value === saved)) {
+      sel.value = saved;
+    } else if (currentProjects.length) {
+      sel.value = currentProjects[currentProjects.length - 1].project_id;
+    }
+  } catch (e) {
+    currentProjects = [];
+    sel.innerHTML = `<option value="">（填入 Developer Key 加载）</option>`;
+  }
+  sel.onchange = () => {
+    saveLocal('mvp_project', sel.value);
+    updatePromptPreview();
+  };
+}
+
+function renderProjects() {
+  const box = document.getElementById('projectListBox');
+  box.innerHTML = (currentProjects || []).map(p => `
+    <div class="projrow">
+      <div class="who"><strong>${esc(p.name)}</strong><span class="st">${esc(p.project_id)}</span></div>
+      <div class="projline"><span class="num">${p.bug_total || 0}</span> 条 Bug，待修 <span class="num ${Number(p.to_fix) > 0 ? 'warn' : ''}">${p.to_fix || 0}</span>，待复测 <span class="num">${p.pending_verify || 0}</span></div>
+      <div class="projline">目标 <a href="${esc(p.target_url)}" target="_blank" rel="noopener">${esc(String(p.target_url).replace(/^https?:\/\//, ''))}</a></div>
+      <div class="kv">
+        <input class="ver-input" id="ver-${esc(p.project_id)}" value="${esc(p.current_version || '')}" placeholder="版本" aria-label="当前版本" />
+        <button class="mini" onclick="saveVersion('${esc(p.project_id)}')">存版本</button>
+        <button class="mini" onclick="editTarget('${esc(p.project_id)}')">改目标</button>
+      </div>
+    </div>`).join('') || '<span class="hint">还没有项目——用上方表单创建第一个</span>';
+}
+
+function createProject() {
+  const pid = document.getElementById('newProjectId').value.trim();
+  const name = document.getElementById('newProjectName').value.trim();
+  const url = document.getElementById('newProjectUrl').value.trim();
+  const version = document.getElementById('newProjectVersion').value.trim();
+  if (!pid || !name || !url) { toast('项目 ID、名称、目标站点都要填'); return; }
+  fetch(`${API}/api/projects`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ project_id: pid, name, target_url: url, current_version: version || 'v1.0.0' })
+  }).then(async res => {
+    if (!res.ok) {
+      const detail = (await res.json().catch(() => ({}))).detail;
+      toast(detail || '创建失败：检查 Developer Key');
+      return;
+    }
+    ['newProjectId', 'newProjectName', 'newProjectUrl', 'newProjectVersion'].forEach(id => document.getElementById(id).value = '');
+    toast('项目已创建：' + pid);
+    await loadProjects();
+    document.getElementById('projectSelect').value = pid;
+    saveLocal('mvp_project', pid);
+    updatePromptPreview();
+    await loadKeys();
+  });
+}
+
+async function patchProject(pid, payload) {
+  const res = await fetch(`${API}/api/projects/${encodeURIComponent(pid)}`, {
+    method: 'PATCH',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) { toast('更新失败：检查 Developer Key'); return; }
+  toast('项目已更新');
+  await refreshAll();
+}
+
+function saveVersion(pid) {
+  const input = document.getElementById('ver-' + pid);
+  if (!input || !input.value.trim()) { toast('版本号不能为空'); return; }
+  patchProject(pid, { current_version: input.value.trim() });
+}
+
+function editTarget(pid) {
+  const p = (currentProjects || []).find(x => x.project_id === pid);
+  const v = prompt('新目标站点地址：', (p && p.target_url) || 'https://');
+  if (!v || (p && v === p.target_url)) return;
+  patchProject(pid, { target_url: v.trim() });
+}
+
+function renderGate() {
+  const g = currentGate || {};
+  const u = document.getElementById('gateUser'), pw = document.getElementById('gatePass');
+  if (!u || !pw) return;
+  u.value = g.user || '';
+  pw.value = g.password || '';
+  document.getElementById('gateStatus').textContent = g.configured
+    ? '已配置：仅浏览器打开看板页面（/ 与 /manage）时需要；API 与 Agent 不使用此凭据'
+    : '未配置：看板门禁凭据未登记（不影响 API 与 Agent）';
+}
+
+async function loadSiteGate() {
+  try {
+    const res = await fetch(`${API}/api/config/site-gate`, { headers: authHeaders() });
+    currentGate = res.ok ? await res.json() : {};
+  } catch (e) {
+    currentGate = {};
+  }
+  renderGate();
+}
+
+async function saveSiteGate() {
+  const user = document.getElementById('gateUser').value.trim();
+  const password = document.getElementById('gatePass').value;
+  if (!user || !password) { toast('用户名与口令都要填（两处留空保存=清除配置）'); return; }
+  const res = await fetch(`${API}/api/config/site-gate`, {
+    method: 'PUT',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ user, password })
+  });
+  if (!res.ok) { toast('保存失败：检查 Developer Key'); return; }
+  toast('门禁凭据已保存（仅看板页面生效）');
+  loadSiteGate();
+}
+
 async function loadKeys() {
   const box = document.getElementById('agentKeysBox');
   try {
     const res = await fetch(`${API}/api/keys`, { headers: authHeaders() });
     if (!res.ok) {
       box.textContent = '填入有效 Developer Key 后可管理 Agent Key';
-      updatePromptPreview();
       return;
     }
     const data = await res.json();
@@ -1633,7 +1774,6 @@ async function loadKeys() {
           <button class="mini ${k.is_active ? 'ghost-danger' : ''}" onclick="toggleKey('${esc(k.id)}')">${k.is_active ? '禁用' : '启用'}</button>
         </div>
       </div>`).join('') || '<span class="hint">暂无 Agent Key——上方输入名称后生成</span>';
-    updatePromptPreview();
   } catch (e) {
     box.textContent = '加载失败：请检查 Developer Key';
   }
@@ -1678,7 +1818,7 @@ function buildAgentPrompt(keyValue, agentName) {
 
 2. 测试目标站点时，若发现 Bug，先调 POST ${location.origin}/api/upload 上传截图，再调 POST ${location.origin}/api/projects/${pid}/bugs 提交结构化 Bug（Header: X-API-Key: ${k}）。
 
-3. 定期调 GET ${location.origin}/api/projects/${pid}/bugs?status=pending_verify 拉取开发者已修复上线的 Bug 进行回归复测，并通过 POST ${location.origin}/api/bugs/<BUG_ID>/verify 回传 passed: true/false。`;
+3. 定期调 GET ${location.origin}/api/agent/tasks?project_id=${pid} 拉取自己的复测工作队列，按 next_step 认领并复测，通过 POST ${location.origin}/api/bugs/<BUG_ID>/verify 回传 passed: true/false。`;
 }
 
 function updatePromptPreview() {
@@ -1699,52 +1839,10 @@ function copyAgentPromptFor(keyId) {
   copyText(buildAgentPrompt(k.key_value, k.name), `已复制 ${k.name} 的接入指令（项目 ${pid}）`);
 }
 
-function copyMarkdownList() {
-  const pid = document.getElementById('projectSelect').value;
-  if (!pid) { toast('先选择一个项目'); return; }
-  const lines = currentBugs.map(b => `- **[${b.id}]** (${b.severity}/${b.status}) ${b.title} — ${b.actual || b.description || ''}`);
-  copyText(`# ${pid} Bug 清单\n\n` + lines.join('\n'), '已复制 Markdown 清单');
-}
-
-function renderGate() {
-  const g = currentGate || {};
-  const u = document.getElementById('gateUser'), pw = document.getElementById('gatePass');
-  if (!u || !pw) return;
-  u.value = g.user || '';
-  pw.value = g.password || '';
-  document.getElementById('gateStatus').textContent = g.configured
-    ? '已配置：仅浏览器打开看板（/）时需要；API 与 Agent 不使用此凭据'
-    : '未配置：看板门禁凭据未登记（不影响 API 与 Agent）';
-}
-
-async function loadSiteGate() {
-  try {
-    const res = await fetch(`${API}/api/config/site-gate`, { headers: authHeaders() });
-    currentGate = res.ok ? await res.json() : {};
-  } catch (e) {
-    currentGate = {};
-  }
-  renderGate();
-  updatePromptPreview();  // 门禁凭据到位后重渲染，接入指令才能带上 Basic Auth
-}
-
-async function saveSiteGate() {
-  const user = document.getElementById('gateUser').value.trim();
-  const password = document.getElementById('gatePass').value;
-  if (!user || !password) { toast('用户名与口令都要填（留空保存=清除配置）'); return; }
-  const res = await fetch(`${API}/api/config/site-gate`, {
-    method: 'PUT',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ user, password })
-  });
-  if (!res.ok) { toast('保存失败：检查 Developer Key'); return; }
-  toast('门禁凭据已保存，接入指令已更新');
-  loadSiteGate();
-}
-
 async function refreshAll() {
   await loadProjects();
-  await Promise.all([loadBugs(), loadSummary(), loadKeys(), loadSiteGate()]);
+  await Promise.all([loadKeys(), loadSiteGate()]);
+  updatePromptPreview();
 }
 
 (() => {
@@ -1765,7 +1863,13 @@ async function refreshAll() {
 @app.get("/", response_class=HTMLResponse)
 def dashboard() -> HTMLResponse:
     # no-store：看板更新后浏览器必须拿新版，避免旧页面造成"改了没生效"的错觉
-    return HTMLResponse(DASHBOARD_HTML, headers={"Cache-Control": "no-store"})
+    return HTMLResponse(DASHBOARD_HTML.replace("<!--STYLE-->", _COMMON_CSS), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/manage", response_class=HTMLResponse)
+def manage_page() -> HTMLResponse:
+    # 管理页：项目 / Agent Keys / 看板门禁 / 接入指令（Caddy 门禁同样覆盖此路径）
+    return HTMLResponse(MANAGE_HTML.replace("<!--STYLE-->", _COMMON_CSS), headers={"Cache-Control": "no-store"})
 
 
 if __name__ == "__main__":
