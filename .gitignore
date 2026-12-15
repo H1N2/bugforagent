@@ -16,3 +16,8 @@ server*.log
 
 # 截图（自检产物，画面含本地 Key，不入库）
 shots/
+
+# 临时验证/取证脚本不入库
+_verify*.py
+_caddy_fix*.py
+_wal_scan.py
