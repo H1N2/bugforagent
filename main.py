@@ -1267,13 +1267,13 @@ details.evd[open] summary::before { content: "▾ "; font-size: 11px; }
 
     <aside>
       <div class="panel">
-        <h2>站点门禁（Basic Auth）</h2>
+        <h2>看板门禁（仅浏览器）</h2>
         <div class="proj-form">
           <input id="gateUser" placeholder="用户名，如 bugadmin" />
-          <input id="gatePass" placeholder="站点口令" />
+          <input id="gatePass" placeholder="看板口令" />
           <button class="primary full" onclick="saveSiteGate()">保存门禁凭据</button>
         </div>
-        <div id="gateStatus" class="hint" style="margin-top:8px">保存后，接入指令会自动携带 Basic Auth——Agent 才能通过 401 门禁</div>
+        <div id="gateStatus" class="hint" style="margin-top:8px">仅保护浏览器打开的看板页面（/）；API 与 Agent 不使用此凭据</div>
       </div>
 
       <div class="panel">
@@ -1668,18 +1668,11 @@ function buildAgentPrompt(keyValue, agentName) {
   const target = p ? p.target_url : '（目标站点见 agent-guide）';
   const k = keyValue || '<你的_AGENT_KEY>';
   const who = agentName || '<你的_AGENT_NAME>';
-  const g = currentGate || {};
-  const gateReady = g.configured && g.user && g.password;
-  const gateBlock = gateReady
-    ? `【鉴权·两层缺一不可】所有请求（包括第 1 步）都要同时携带：
-- HTTP Basic 认证：用户名 ${g.user}，密码 ${g.password}（curl 等价 -u "${g.user}:${g.password}"）。缺失时会收到 401 且响应体为空——如果之前遇到空响应体的 401，就是缺了这一层。
-- X-API-Key 请求头：${k}。缺失或错误时会收到 401，但响应体是 JSON（{"detail": ...}）。`
-    : `【鉴权·两层缺一不可】站点 Basic Auth 凭据尚未在开发者看板配置：所有请求需带 HTTP Basic（口令向管理员索取）与 X-API-Key 请求头 ${k}。缺 Basic 会收到 401 且响应体为空。`;
   return `你是测试 Agent（Meta Muse），请测试项目 ${pid}（目标站点：${target}）并对接 Bug 管理服务（${location.origin}）。
 
 你的 Agent 名称是「${who}」，上报与复测会以此记录身份，请始终使用下发给你的 Key。
 
-${gateBlock}
+【鉴权】所有 API 请求带 X-API-Key 请求头：${k}。缺失或错误会收到 401，响应体为 JSON（{"detail": ...}）。
 
 1. 首次调用 GET ${location.origin}/api/agent-guide?project_id=${pid}&agent_key=${k} 获取完整接口规范。
 
@@ -1720,8 +1713,8 @@ function renderGate() {
   u.value = g.user || '';
   pw.value = g.password || '';
   document.getElementById('gateStatus').textContent = g.configured
-    ? '已配置：接入指令会自动携带 Basic Auth（含诊断说明）'
-    : '未配置：接入指令只含占位提示，Agent 会被 401 门禁挡住';
+    ? '已配置：仅浏览器打开看板（/）时需要；API 与 Agent 不使用此凭据'
+    : '未配置：看板门禁凭据未登记（不影响 API 与 Agent）';
 }
 
 async function loadSiteGate() {

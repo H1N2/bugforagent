@@ -1,4 +1,4 @@
-"""冒烟测试：闭环 + 多项目 + Agent 认领/队列/分页，共 18 步。
+"""冒烟测试：闭环 + 多项目 + Agent 认领/队列/分页/看板门禁，共 19 步。
 
 前提：服务已启动。用法：
 
@@ -6,8 +6,10 @@
         --dev-key dev_xxx --agent-key agt_xxx \
         [--basic-auth user:pass] [--project lengong-905050]
 
+API 层只依赖 X-API-Key（不需要 Basic Auth）；--basic-auth 仅用于第 19 步的看板门禁检查
+（生产 Caddy 对 / 有 Basic Auth，本地直跑 uvicorn 无门禁时该步自动降级为仅验 API）。
 注意：会创建 smoke-second 测试项目与 smoke-worker-2 测试 Key（预期残留）。
-仅用标准库（urllib），无第三方依赖。生产站点启用 Caddy Basic Auth 时必须传 --basic-auth。
+仅用标准库（urllib），无第三方依赖。
 """
 
 import argparse
@@ -18,7 +20,7 @@ import urllib.error
 import urllib.request
 
 
-def call(method: str, url: str, key: str | None = None, payload=None, expect: int = 200,
+def call(method: str, url: str, key: str | None = None, payload=None, expect: int | None = 200,
          basic_auth: str | None = None):
     """发起请求并断言状态码；网络级错误（非 HTTP 状态错误）自动重试 3 次——
     走代理链路时偶发 TLS 抖动 / 读超时 / 连接重置，重试可自愈。
@@ -34,7 +36,7 @@ def call(method: str, url: str, key: str | None = None, payload=None, expect: in
     raise SystemExit(f"网络错误（已重试 3 次）: {method} {url} -> {last_err}")
 
 
-def _call_once(method: str, url: str, key: str | None, payload, expect: int,
+def _call_once(method: str, url: str, key: str | None, payload, expect: int | None,
                basic_auth: str | None):
     req = urllib.request.Request(url, method=method)
     if basic_auth:
@@ -53,6 +55,10 @@ def _call_once(method: str, url: str, key: str | None, payload, expect: int,
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "replace")
         status = e.code
+    if expect is None:  # 探测模式：不校验状态码，原样返回
+        if body and body.strip().startswith(("{", "[")):
+            return json.loads(body)
+        return body
     assert status == expect, f"{method} {url} -> HTTP {status}（期望 {expect}）: {body[:300]}"
     if body and body.strip().startswith(("{", "[")):
         return json.loads(body)
@@ -247,7 +253,17 @@ def main() -> None:
     assert back["configured"] == orig["configured"] and back["user"] == orig["user"]
     print("[18] 站点门禁凭据配置/权限/还原 OK")
 
-    print("\n全部通过：闭环 + 多项目 + 认领/队列/分页/门禁配置（18 步）")
+    # 19. 鉴权边界：API 免 Basic（仅 X-API-Key）；看板页面有门禁（仅生产 Caddy 环境）
+    call("GET", f"{base}/api/projects", key=dev, expect=200)  # 不带任何 Basic 凭据
+    dash = call("GET", f"{base}/", expect=None)  # 探测：有无看板门禁
+    if isinstance(dash, str) and "Bug 工作台" in dash:
+        print("[19] 本地直跑（无门禁）：API 免 Basic OK；看板门禁检查跳过")
+    else:
+        call("GET", f"{base}/", expect=401)                       # 无凭据 → 门禁 401
+        call("GET", f"{base}/", basic_auth=auth, expect=200)     # 门禁凭据 → 200
+        print("[19] 鉴权边界 OK：API 免 Basic / 看板门禁 401→200")
+
+    print("\n全部通过：闭环 + 多项目 + 认领/队列/分页/门禁配置（19 步）")
 
 
 if __name__ == "__main__":

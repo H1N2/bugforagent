@@ -12,18 +12,21 @@
 nginx (SNI 流式分流, /etc/nginx/stream-enabled/443-sni.conf)
    │  bug.161808.xyz → 127.0.0.1:8444 (proxy_protocol 透传)
    ▼
-Caddy (TLS 终结 + 站点级 Basic Auth 门禁, /etc/caddy/Caddyfile)
-   │  reverse_proxy
+Caddy (TLS 终结 + 看板门禁, /etc/caddy/Caddyfile)
+   │  Basic Auth 仅匹配 path /（看板页面）；/api 与 /uploads 直通
    ▼
 uvicorn (systemd: agent-bug-mvp，仅监听 127.0.0.1:8000)  →  /opt/agent-bug-mvp
 ```
 
-**两层防护**：
-1. **Basic Auth 门禁**（Caddy `basic_auth`，用户 `bugadmin`）：公网扫描器/机器人全部挡在 401；
-   浏览器首次访问输入口令后记住，Agent 每个请求带 `-u bugadmin:<口令>`。口令只存用户处，
-   Caddyfile 中仅存 bcrypt 哈希。更换口令：`caddy hash-password --plaintext '<新口令>'` 生成哈希，
-   替换 Caddyfile 中哈希后 `systemctl reload caddy`。
-2. **后端不对公网开放**：uvicorn 仅绑 `127.0.0.1:8000`，ufw 已关闭 8000 端口，Caddy 是唯一入口。
+**防护分层**：
+1. **看板门禁**（Caddy `basic_auth /`，用户 `bugadmin`）：仅保护浏览器打开的看板页面 `/`，
+   公网扫描器打不开界面；Agent 与 API 调用**不使用**此凭据（口令不进任何提示词）。
+   口令只存用户处与看板「看板门禁」面板，Caddyfile 中仅存 bcrypt 哈希。
+   更换口令：`caddy hash-password --plaintext '<新口令>'` 生成哈希，替换 Caddyfile 中哈希后
+   `systemctl reload caddy`，再到看板「看板门禁」面板同步保存新口令。
+2. **API 鉴权**：全部接口由 `X-API-Key` 保护（144 位熵、developer/agent 角色隔离）；
+   仅 `/api/agent-guide` 免 Key（只含项目名与目标地址，属公开引导信息）。
+3. **后端不对公网开放**：uvicorn 仅绑 `127.0.0.1:8000`，ufw 已关闭 8000 端口，Caddy 是唯一入口。
 
 同机还跑有 www.161808.xyz 静态站（同走 8444）、18080 的 hub 服务、4443 的默认后端，互不影响。
 
