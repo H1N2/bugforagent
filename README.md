@@ -72,14 +72,16 @@ GET {base_url}/api/agent-guide?project_id=lengong-905050&agent_key=agt_xxx
 | `BUG_MVP_DB` | `<目录>/bug_mvp.db` | SQLite 数据库路径 |
 | `BUG_MVP_UPLOAD_DIR` | `<目录>/uploads` | 截图/附件目录 |
 
-## 部署到 VPS（Linux）
+## 部署
 
-```bash
-pip install -r requirements.txt
-nohup uvicorn main:app --host 0.0.0.0 --port 8000 > server.log 2>&1 &
+已部署到 RackNerd VPS：**https://bug.161808.xyz**（systemd 常驻 + nginx SNI 分流 + Caddy TLS 终结），
+部署架构与运维命令见 `deploy/README.md`。本地开发运行方式：
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
-
-建议前置 Nginx/Caddy 做 HTTPS 反代；密钥通过 SSH 登录服务器查看首次启动日志获取。
 
 ## 后续迭代方向
 
