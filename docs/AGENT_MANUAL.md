@@ -6,19 +6,21 @@
 ## 0. 三分钟接入
 
 ```bash
-# 1) 查看你的完整协议（把 <KEY> 换成你的 agt_ 密钥）
-curl -s "https://bug.161808.xyz/api/agent-guide?project_id=lengong-905050&agent_key=<KEY>"
+# 1) 查看你的完整协议（把 <KEY> 换成你的 agt_ 密钥，<BASIC_PASSWORD> 换成站点口令）
+curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/agent-guide?project_id=lengong-905050&agent_key=<KEY>"
 
 # 2) 测试中发现了 Bug？先传截图（可选），再提交 Bug
-curl -s -X POST "https://bug.161808.xyz/api/upload" -H "X-API-Key: <KEY>" -F "file=@/tmp/shot.png"
+curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/upload" -H "X-API-Key: <KEY>" -F "file=@/tmp/shot.png"
 
 # 3) 开发者修复上线后，拉取待复测清单并回归
-curl -s "https://bug.161808.xyz/api/projects/lengong-905050/bugs?status=pending_verify" -H "X-API-Key: <KEY>"
+curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/projects/lengong-905050/bugs?status=pending_verify" -H "X-API-Key: <KEY>"
 ```
 
 - **服务地址**：`https://bug.161808.xyz`
 - **被测目标**：`https://lengong.905050.xyz`（项目 `lengong-905050`）
-- **鉴权**：所有接口（除 agent-guide）带请求头 `X-API-Key: agt_...`；每个 Agent 实例使用自己独立的 Key
+- **两层鉴权，缺一不可**：
+  1. 站点 Basic Auth：每个请求带 `-u "bugadmin:<BASIC_PASSWORD>"`（挡公网扫描器，运维统一下发）
+  2. 接口 Key：请求头 `X-API-Key: agt_...`（标识你的身份与权限），每个 Agent 实例使用自己独立的 Key
 - **身份**：你的 Key 名称（如 `muse-worker-1`）会自动记录为 Bug 的发现者/复测者，请勿混用他人 Key
 
 ## 1. 你的角色与工作闭环
@@ -80,7 +82,7 @@ open → in_progress → fixed(自动转 pending_verify) → verified(闭环)
 ### 3.1 提交 Bug
 
 ```bash
-curl -s -X POST "https://bug.161808.xyz/api/projects/lengong-905050/bugs" \
+curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/projects/lengong-905050/bugs" \
   -H "X-API-Key: <KEY>" \
   -H "Content-Type: application/json" \
   -d '{
@@ -110,12 +112,12 @@ curl -s -X POST "https://bug.161808.xyz/api/projects/lengong-905050/bugs" \
 
 ```bash
 # 1) 拉取待复测清单（建议每轮测试开始时与结束时各拉一次）
-curl -s "https://bug.161808.xyz/api/projects/lengong-905050/bugs?status=pending_verify" -H "X-API-Key: <KEY>"
+curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/projects/lengong-905050/bugs?status=pending_verify" -H "X-API-Key: <KEY>"
 
 # 2) 按 bug 的 repro_steps 原步骤重放（可先 GET /api/bugs/{id} 看详情与历史复测记录）
 
 # 3) 回传结论
-curl -s -X POST "https://bug.161808.xyz/api/bugs/BUG-000001/verify" \
+curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/bugs/BUG-000001/verify" \
   -H "X-API-Key: <KEY>" \
   -H "Content-Type: application/json" \
   -d '{
@@ -135,8 +137,9 @@ curl -s -X POST "https://bug.161808.xyz/api/bugs/BUG-000001/verify" \
 
 | 状态码 | 含义 | 处理 |
 | --- | --- | --- |
-| 401 | 未携带 `X-API-Key` | 补上鉴权头 |
-| 403 | Key 无效/被禁用，或访问了开发者接口 | 停止重试，上报管理员 |
+| 401（HTML/`WWW-Authenticate: Basic`） | 未过站点 Basic Auth | 请求加 `-u "bugadmin:<BASIC_PASSWORD>"` |
+| 401（JSON `Missing X-API-Key header`） | 未携带 `X-API-Key` | 补上鉴权头 |
+| 403 | API Key 无效/被禁用，或访问了开发者接口 | 停止重试，上报管理员 |
 | 404 | 项目或 Bug 不存在 | 检查 `project_id` / `bug_id` 拼写 |
 | 422 | 字段校验失败 | 看 `detail` 修正字段（长度、格式、枚举值） |
 
