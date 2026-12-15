@@ -1295,12 +1295,13 @@ details.evd[open] summary::before { content: "▾ "; font-size: 11px; }
           <button class="primary" onclick="createAgentKey()">生成</button>
         </div>
         <div id="agentKeysBox" class="hint">填入 Developer Key 后可查看与管理</div>
+        <div class="hint" style="margin-top:8px">「接入指令」按上方所选项目生成——下发前先切好项目</div>
       </div>
 
       <div class="panel">
-        <h2>Muse 接入提示词</h2>
+        <h2>Muse 接入提示词 <span id="promptProjectTag" style="font-weight:400;color:var(--ink-3);font-size:12px"></span></h2>
         <pre class="prompt-pre" id="promptPreview"></pre>
-        <div class="hint" style="margin-top:8px">上方为模板（Key 是占位符）。给具体实例下发：在 Agent Keys 行点「接入指令」，复制含该 Key 与身份名的完整提示词。</div>
+        <div class="hint" style="margin-top:8px">按<b>上方所选项目</b>生成（Key 是占位符）。给具体实例下发：在 Agent Keys 行点「接入指令」，复制含该 Key 与身份名的完整提示词。</div>
       </div>
     </aside>
   </div>
@@ -1688,6 +1689,9 @@ ${gateBlock}
 }
 
 function updatePromptPreview() {
+  const pid = document.getElementById('projectSelect').value;
+  const p = (currentProjects || []).find(x => x.project_id === pid);
+  document.getElementById('promptProjectTag').textContent = p ? `— 项目：${p.name}（${pid}）` : '';
   document.getElementById('promptPreview').textContent = buildAgentPrompt(null, null);
 }
 
@@ -1698,7 +1702,8 @@ function copyAgentPrompt() {
 function copyAgentPromptFor(keyId) {
   const k = (currentAgentKeys || []).find(x => x.id === keyId);
   if (!k) return;
-  copyText(buildAgentPrompt(k.key_value, k.name), `已复制 ${k.name} 的接入指令（含其 Key）`);
+  const pid = document.getElementById('projectSelect').value;
+  copyText(buildAgentPrompt(k.key_value, k.name), `已复制 ${k.name} 的接入指令（项目 ${pid}）`);
 }
 
 function copyMarkdownList() {
@@ -1765,8 +1770,9 @@ async function refreshAll() {
 
 
 @app.get("/", response_class=HTMLResponse)
-def dashboard() -> str:
-    return DASHBOARD_HTML
+def dashboard() -> HTMLResponse:
+    # no-store：看板更新后浏览器必须拿新版，避免旧页面造成"改了没生效"的错觉
+    return HTMLResponse(DASHBOARD_HTML, headers={"Cache-Control": "no-store"})
 
 
 if __name__ == "__main__":
