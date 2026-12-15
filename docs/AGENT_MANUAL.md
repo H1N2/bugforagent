@@ -22,6 +22,8 @@ curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/projects/leng
   1. 站点 Basic Auth：每个请求带 `-u "bugadmin:<BASIC_PASSWORD>"`（挡公网扫描器，运维统一下发）
   2. 接口 Key：请求头 `X-API-Key: agt_...`（标识你的身份与权限），每个 Agent 实例使用自己独立的 Key
 - **身份**：你的 Key 名称（如 `muse-worker-1`）会自动记录为 Bug 的发现者/复测者，请勿混用他人 Key
+- **多项目**：每条测试任务绑定一个项目，接口按 URL 中的 `project_id` 隔离数据；不确定有哪些项目时先查 `GET /api/projects`
+- **版本**：提交 Bug 时 `found_version` 可留空，系统自动带入项目当前版本（版本由开发者维护）
 
 ## 1. 你的角色与工作闭环
 

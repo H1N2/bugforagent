@@ -1,4 +1,4 @@
-"""冒烟测试：验证「提交 → 去重 → 修复 → 复测 → 通过/打回」完整闭环。
+"""冒烟测试：验证「提交 → 去重 → 修复 → 复测 → 通过/打回」闭环 + 多项目隔离，共 12 步。
 
 前提：服务已启动。用法：
 
@@ -6,8 +6,8 @@
         --dev-key dev_xxx --agent-key agt_xxx \
         [--basic-auth user:pass] [--project lengong-905050]
 
-仅用标准库（urllib），无第三方依赖。生产站点启用了 Caddy Basic Auth 门禁时，
-必须传 --basic-auth（格式 user:pass），否则所有请求被 401 挡在门外。
+注意：第 11-12 步会创建名为 smoke-second 的测试项目（无法通过 API 删除，属预期残留）。
+仅用标准库（urllib），无第三方依赖。生产站点启用 Caddy Basic Auth 时必须传 --basic-auth。
 """
 
 import argparse
@@ -137,7 +137,32 @@ def main() -> None:
     assert bug1["id"] in md
     print("[10] summary + markdown 导出 OK:", summary)
 
-    print("\n全部通过：闭环验证完成（提交 → 去重 → 修复 → 复测 → 通过/打回）")
+    # 11. 多项目：创建第二项目，Bug 隔离 + found_version 自动取项目版本
+    call("POST", f"{base}/api/projects", key=dev,
+         payload={"project_id": "smoke-second", "name": "冒烟第二项目",
+                  "target_url": "https://second.example.com", "current_version": "v0.2.0"},
+         expect=201, basic_auth=auth)
+    bug3 = call("POST", f"{base}/api/projects/smoke-second/bugs", key=agt,
+                payload=dict(payload, title="第二项目的 Bug", fingerprint="smoke-second-bug",
+                             found_version=""),
+                expect=201, basic_auth=auth)["bug"]
+    assert bug3["found_version"] == "v0.2.0", f"期望自动带入项目版本 v0.2.0，实际 {bug3['found_version']}"
+    lst1 = call("GET", f"{base}/api/projects/{pid}/bugs", key=dev, basic_auth=auth)
+    lst2 = call("GET", f"{base}/api/projects/smoke-second/bugs", key=dev, basic_auth=auth)
+    assert all(x["id"] != bug3["id"] for x in lst1["bugs"]), "第二项目的 Bug 泄漏进了第一项目"
+    assert any(x["id"] == bug3["id"] for x in lst2["bugs"])
+    print("[11] 多项目隔离 + 版本自动带入 OK:", bug3["id"], "->", bug3["found_version"])
+
+    # 12. 项目更新与项目统计
+    up = call("PATCH", f"{base}/api/projects/smoke-second", key=dev,
+              payload={"current_version": "v0.3.0"}, expect=200, basic_auth=auth)
+    assert up["project"]["current_version"] == "v0.3.0"
+    pl = call("GET", f"{base}/api/projects", key=dev, basic_auth=auth)["projects"]
+    stat = next(p for p in pl if p["project_id"] == "smoke-second")
+    assert stat["bug_total"] == 1 and stat["to_fix"] == 1
+    print("[12] 项目 PATCH + 统计 OK: smoke-second to_fix =", stat["to_fix"])
+
+    print("\n全部通过：闭环验证完成（提交 → 去重 → 修复 → 复测 → 通过/打回 → 多项目隔离）")
 
 
 if __name__ == "__main__":

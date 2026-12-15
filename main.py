@@ -208,6 +208,12 @@ class ProjectCreate(BaseModel):
     current_version: str = Field(default="v1.0.0", max_length=64)
 
 
+class ProjectPatch(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    target_url: Optional[str] = Field(default=None, min_length=4, max_length=300)
+    current_version: Optional[str] = Field(default=None, max_length=64)
+
+
 class BugCreate(BaseModel):
     title: str = Field(..., min_length=2, max_length=200)
     severity: str = Field(default="major", pattern=r"^(blocker|major|minor)$")
@@ -336,20 +342,34 @@ def format_bug_markdown(b: dict[str, Any]) -> str:
 
 # ==================== Agent 接入指南 ====================
 
+def fetch_project(conn: sqlite3.Connection, project_id: Optional[str]) -> Optional[sqlite3.Row]:
+    """显式指定 project_id 时按 ID 查（不存在返回 None）；未指定时回退到最早创建的项目。"""
+    if project_id:
+        return conn.execute(
+            "SELECT project_id, name, target_url, current_version FROM projects WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+    return conn.execute(
+        "SELECT project_id, name, target_url, current_version FROM projects ORDER BY created_at ASC LIMIT 1"
+    ).fetchone()
+
+
 @app.get("/api/agent-guide", response_class=PlainTextResponse)
 def agent_guide(
     request: Request,
-    project_id: str = Query(default=DEFAULT_PROJECT_ID),
+    project_id: Optional[str] = Query(default=None),
     agent_key: str = Query(default="<YOUR_AGENT_KEY>"),
 ) -> str:
     base_url = str(request.base_url).rstrip("/")
     with get_conn() as conn:
-        proj = conn.execute(
-            "SELECT project_id, name, target_url, current_version FROM projects WHERE project_id = ?",
-            (project_id,),
-        ).fetchone()
-    target_url = proj["target_url"] if proj else "https://lengong.905050.xyz"
-    proj_name = proj["name"] if proj else project_id
+        proj = fetch_project(conn, project_id)
+    if proj is None:
+        if project_id:
+            return f"# 项目 `{project_id}` 不存在\n\n请开发者先用 POST /api/projects 创建，或检查 project_id 拼写。\n"
+        return "还没有任何项目。请开发者先用 POST /api/projects 创建项目，再把 project_id 传入本接口。\n"
+    project_id = proj["project_id"]
+    target_url = proj["target_url"]
+    proj_name = proj["name"]
 
     return f"""# AI Test Agent 接入协议（项目：{proj_name} / `{project_id}`）
 
@@ -424,7 +444,29 @@ def list_projects(_: AuthPrincipal = Depends(get_principal)) -> dict[str, Any]:
         rows = conn.execute(
             "SELECT project_id, name, target_url, current_version, created_at FROM projects ORDER BY created_at DESC"
         ).fetchall()
-    return {"projects": [dict(r) for r in rows]}
+        stat_rows = conn.execute(
+            "SELECT project_id, status, COUNT(*) AS cnt FROM bugs GROUP BY project_id, status"
+        ).fetchall()
+
+    stats: dict[str, dict[str, int]] = {}
+    for r in stat_rows:
+        s = stats.setdefault(r["project_id"], {"to_fix": 0, "pending_verify": 0, "total": 0})
+        cnt = int(r["cnt"])
+        s["total"] += cnt
+        if r["status"] in ("open", "reopened"):
+            s["to_fix"] += cnt
+        elif r["status"] == "pending_verify":
+            s["pending_verify"] += cnt
+
+    projects = []
+    for r in rows:
+        item = dict(r)
+        st = stats.get(r["project_id"], {})
+        item["to_fix"] = st.get("to_fix", 0)
+        item["pending_verify"] = st.get("pending_verify", 0)
+        item["bug_total"] = st.get("total", 0)
+        projects.append(item)
+    return {"projects": projects}
 
 
 @app.post("/api/projects", status_code=201)
@@ -448,6 +490,28 @@ def create_project(payload: ProjectCreate, _: AuthPrincipal = Depends(require_de
             item,
         )
     return {"project": item}
+
+
+@app.patch("/api/projects/{project_id}")
+def update_project(
+    project_id: str,
+    payload: ProjectPatch,
+    _: AuthPrincipal = Depends(require_developer),
+) -> dict[str, Any]:
+    fields = {k: v for k, v in payload.model_dump().items() if v is not None}
+    if not fields:
+        raise HTTPException(status_code=422, detail="No fields to update")
+    with get_conn() as conn:
+        row = conn.execute("SELECT project_id FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+        sets = ", ".join(f"{k} = :{k}" for k in fields)
+        conn.execute(f"UPDATE projects SET {sets} WHERE project_id = :__pid", {**fields, "__pid": project_id})
+        updated = conn.execute(
+            "SELECT project_id, name, target_url, current_version, created_at FROM projects WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+    return {"project": dict(updated)}
 
 
 @app.get("/api/projects/{project_id}/summary")
@@ -537,9 +601,13 @@ def report_bug(
     ts = now_iso()
 
     with get_conn() as conn:
-        proj = conn.execute("SELECT project_id FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+        proj = conn.execute(
+            "SELECT project_id, current_version FROM projects WHERE project_id = ?", (project_id,)
+        ).fetchone()
         if not proj:
             raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+        # found_version 留空时自动取项目当前版本——版本由开发者维护
+        found_version = payload.found_version.strip() or (proj["current_version"] or "")
 
         # 相同 project_id + fingerprint 且处于活跃/待测状态的 Bug 自动合并
         dup = conn.execute(
@@ -603,7 +671,7 @@ def report_bug(
                 payload.actual.strip(),
                 json.dumps(payload.screenshots, ensure_ascii=False),
                 json.dumps(payload.logs, ensure_ascii=False),
-                payload.found_version.strip(),
+                found_version,
                 agent.name,
                 ts,
                 ts,
@@ -760,131 +828,238 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AI Agent Bug 管理看板</title>
+<title>Bug 工作台</title>
 <style>
 :root {
-  --bg: #f5f6f8; --card: #ffffff; --border: #e2e5ea; --text: #1f2430;
-  --muted: #6b7280; --accent: #2563eb; --accent-soft: #eff4ff;
-  --green: #16a34a; --green-soft: #e8f7ee;
-  --amber: #b45309; --amber-soft: #fdf3e3;
-  --red: #dc2626; --red-soft: #fdeaea;
-  --gray-soft: #eef0f3;
-  --mono: ui-monospace, SFMono-Regular, Consolas, "Courier New", monospace;
+  --bg: #f2f4f7; --surface: #ffffff; --surface-2: #f6f8fa;
+  --border: #dfe4ea; --border-strong: #c9d0d9;
+  --ink: #1c222e; --ink-2: #5b6572; --ink-3: #76808c;
+  --accent: #2456c6; --accent-ink: #ffffff;
+  --danger: #c62839; --ok: #1f7a3d; --warn: #b26b00;
+  --open-bg: #fcebed;   --open-ink: #a32031;
+  --wip-bg: #fcf3e2;    --wip-ink: #8f5600;
+  --verify-bg: #e9f0fd; --verify-ink: #1e49a8;
+  --done-bg: #e8f5ec;   --done-ink: #1f7a3d;
+  --closed-bg: #eaedf1; --closed-ink: #5b6572;
+  --mono: "Cascadia Code", Consolas, "SFMono-Regular", Menlo, monospace;
+  --sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #10131a; --surface: #171c26; --surface-2: #1d2330;
+    --border: #2a3140; --border-strong: #3a4354;
+    --ink: #e4e8ef; --ink-2: #9ba5b4; --ink-3: #7d8794;
+    --accent: #6c97f2; --accent-ink: #0c1220;
+    --open-bg: #3a2126;   --open-ink: #f2a0ab;
+    --wip-bg: #382c17;    --wip-ink: #e5b267;
+    --verify-bg: #1c2a47; --verify-ink: #9db9f0;
+    --done-bg: #1c3325;   --done-ink: #86c79b;
+    --closed-bg: #232936; --closed-ink: #9ba5b4;
+  }
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.6 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
-.wrap { max-width: 1280px; margin: 0 auto; padding: 20px 16px 48px; }
-h1 { font-size: 18px; margin: 0 0 4px; }
-.sub { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
-.card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
-.card h3 { margin: 0 0 10px; font-size: 14px; }
-.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.grid-2 { display: grid; grid-template-columns: minmax(0,1fr) 360px; gap: 14px; align-items: start; }
-@media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
-input, select, button { font: inherit; }
-input, select { border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; background: #fff; color: var(--text); }
-input:focus, select:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
-button { border: 1px solid var(--border); background: #fff; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.55 var(--sans); }
+.wrap { max-width: 1280px; margin: 0 auto; padding: 18px 16px 56px; }
+a { color: var(--accent); }
+
+/* 顶栏 */
+.topbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 10px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
+.brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-right: auto; }
+.brand h1 { font-size: 16px; margin: 0; }
+.brand .target { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); }
+.brand .target a { color: inherit; text-decoration: none; }
+.brand .target a:hover { color: var(--accent); }
+
+input, select { font: inherit; border: 1px solid var(--border-strong); border-radius: 8px; padding: 6px 10px; background: var(--surface); color: var(--ink); }
+button { font: inherit; border: 1px solid var(--border-strong); background: var(--surface); color: var(--ink); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
 button:hover { border-color: var(--accent); color: var(--accent); }
-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-button.primary:hover { color: #fff; opacity: .92; }
-button.success { background: var(--green); border-color: var(--green); color: #fff; }
-button.success:hover { color: #fff; opacity: .92; }
-button.secondary { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
-.muted { color: var(--muted); font-size: 12px; }
-pre { background: #f8f9fb; border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow: auto; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; margin: 6px 0; }
-.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin-bottom: 14px; }
-.stat { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
-.stat b { font-size: 18px; display: block; }
-.stat span { color: var(--muted); font-size: 12px; }
-.bug { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
-.bug h3 { margin: 0 0 6px; font-size: 14px; word-break: break-all; }
-.badge { display: inline-block; border-radius: 999px; padding: 1px 9px; font-size: 11px; font-weight: 600; margin-right: 6px; }
-.badge.blocker { background: var(--red-soft); color: var(--red); }
-.badge.major { background: var(--amber-soft); color: var(--amber); }
-.badge.minor { background: var(--gray-soft); color: var(--muted); }
-.badge.open, .badge.reopened { background: var(--red-soft); color: var(--red); }
-.badge.in_progress { background: var(--amber-soft); color: var(--amber); }
-.badge.pending_verify { background: var(--accent-soft); color: var(--accent); }
-.badge.verified { background: var(--green-soft); color: var(--green); }
-.badge.closed { background: var(--gray-soft); color: var(--muted); }
-.shots img { width: 96px; height: 64px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); margin-right: 6px; }
-.logline { font-family: var(--mono); font-size: 12px; background: #f8f9fb; border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; margin: 3px 0; word-break: break-all; }
-.detail { font-size: 13px; }
-.sep { border: 0; border-top: 1px dashed var(--border); margin: 10px 0; }
-.keyrow { padding: 8px 0; border-top: 1px solid var(--border); }
-#bugList:empty::after { content: "（无记录）"; color: var(--muted); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+button.primary:hover { color: var(--accent-ink); filter: brightness(1.08); }
+button.go { background: var(--done-bg); border-color: transparent; color: var(--done-ink); font-weight: 600; }
+button.go:hover { color: var(--done-ink); border-color: transparent; filter: brightness(.95); }
+button.ghost-danger { border-color: transparent; background: transparent; color: var(--danger); }
+button.ghost-danger:hover { background: var(--open-bg); border-color: transparent; color: var(--danger); }
+button.mini { padding: 2px 9px; font-size: 11.5px; border-radius: 6px; }
+input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* 流水线 —— 页面的视觉主角 */
+.pipeline { margin: 14px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px 12px; }
+.bar { display: flex; gap: 3px; height: 12px; }
+.bar .seg { border: 0; padding: 0; min-width: 10px; flex-grow: var(--w, 1); flex-basis: 0; border-radius: 4px; cursor: pointer; }
+.seg[data-st="fix"] { background: var(--danger); }
+.seg[data-st="wip"] { background: var(--warn); }
+.seg[data-st="verify"] { background: var(--accent); }
+.seg[data-st="done"] { background: var(--ok); }
+.seg[data-st="closed"] { background: var(--border-strong); }
+.seg:hover { filter: brightness(1.12); }
+.bar-empty { color: var(--ink-3); font-size: 12.5px; align-self: center; }
+.legend { display: flex; gap: 24px; flex-wrap: wrap; margin-top: 10px; }
+.legend button { display: flex; align-items: baseline; gap: 7px; border: 0; background: none; padding: 0; cursor: pointer; color: var(--ink-2); font-size: 12.5px; }
+.legend button b { font-family: var(--mono); font-size: 17px; font-weight: 600; color: var(--ink); }
+.legend .l-fix b { color: var(--open-ink); }
+.legend .l-wip b { color: var(--wip-ink); }
+.legend .l-verify b { color: var(--verify-ink); }
+.legend .l-done b { color: var(--done-ink); }
+.legend .l-closed b { color: var(--ink-2); }
+.legend button:hover b, .legend button[aria-pressed="true"] b { text-decoration: underline; text-underline-offset: 4px; }
+.legend button[aria-pressed="true"] { color: var(--ink); }
+
+/* 工具行 */
+.toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 14px; }
+.count-label { margin-left: auto; color: var(--ink-3); font-size: 12.5px; font-family: var(--mono); }
+
+/* 主区 */
+.split { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; align-items: start; }
+@media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
+.ledger { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; min-height: 60px; }
+.ledger-empty { padding: 30px 16px; color: var(--ink-3); font-size: 13px; text-align: center; }
+.bug { padding: 13px 16px 14px; border-top: 1px solid var(--border); }
+.bug:first-child { border-top: 0; }
+.bug:hover { background: var(--surface-2); }
+.bug h3 { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.5; word-break: break-all; }
+.bug h3 .bid { font-family: var(--mono); font-size: 12px; font-weight: 500; color: var(--ink-3); margin-right: 8px; }
+.chips { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 7px; }
+.chip { font-size: 11.5px; font-weight: 600; border-radius: 5px; padding: 1px 8px; }
+.chip.c-open { background: var(--open-bg); color: var(--open-ink); }
+.chip.c-wip { background: var(--wip-bg); color: var(--wip-ink); }
+.chip.c-verify { background: var(--verify-bg); color: var(--verify-ink); }
+.chip.c-done { background: var(--done-bg); color: var(--done-ink); }
+.chip.c-closed { background: var(--closed-bg); color: var(--closed-ink); }
+.meta { display: flex; gap: 4px 14px; flex-wrap: wrap; margin-top: 7px; font-size: 12px; color: var(--ink-2); }
+.num { font-family: var(--mono); }
+.warn { color: var(--danger); font-weight: 600; }
+.evidence { margin-top: 8px; display: grid; gap: 5px; font-size: 13px; }
+.evidence .pair b { color: var(--ink-2); font-weight: 500; margin-right: 7px; }
+.records { margin-top: 8px; font-size: 12px; color: var(--ink-2); display: grid; gap: 3px; }
+.records b { color: var(--ink-2); font-weight: 500; margin-right: 6px; }
+details.evd { margin-top: 9px; border-top: 1px dashed var(--border); padding-top: 8px; }
+details.evd summary { cursor: pointer; user-select: none; list-style: none; color: var(--accent); font-size: 12.5px; }
+details.evd summary::-webkit-details-marker { display: none; }
+details.evd summary::before { content: "▸ "; font-size: 11px; }
+details.evd[open] summary::before { content: "▾ "; font-size: 11px; }
+.evd-body { margin-top: 9px; display: grid; gap: 9px; }
+.evd-body .cap { font-size: 11.5px; color: var(--ink-3); }
+.steps { margin: 3px 0 0; font-family: var(--mono); font-size: 12px; color: var(--ink-2); white-space: pre-wrap; word-break: break-word; background: var(--surface-2); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; max-height: 200px; overflow: auto; }
+.logline { font-family: var(--mono); font-size: 12px; color: var(--ink-2); background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; word-break: break-all; }
+.hist { display: grid; gap: 3px; font-size: 12px; color: var(--ink-2); }
+.hist .passed { color: var(--done-ink); }
+.hist .failed { color: var(--danger); }
+.shots { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.shots img { display: block; width: 88px; height: 58px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); }
+.shots a:hover img { border-color: var(--accent); }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 11px; }
+
+/* 侧栏 */
+.panel { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px; }
+.panel + .panel { margin-top: 14px; }
+.panel h2 { margin: 0 0 10px; font-size: 13.5px; }
+.keyrow { display: grid; gap: 4px; padding: 9px 0; border-top: 1px solid var(--border); }
+.keyrow .who { display: flex; align-items: baseline; gap: 8px; font-size: 13px; }
+.keyrow .who .st { font-size: 11.5px; color: var(--ink-3); }
+.keyrow .kv { display: flex; align-items: center; gap: 6px; }
+.keyrow .kv code { flex: 1; font-family: var(--mono); font-size: 11.5px; color: var(--ink-2); word-break: break-all; }
+.keyrow .kv.off code { text-decoration: line-through; color: var(--ink-3); }
+.prompt-pre { margin: 0; background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; max-height: 300px; overflow: auto; font-family: var(--mono); font-size: 11.5px; color: var(--ink-2); white-space: pre-wrap; word-break: break-word; }
+.hint { color: var(--ink-3); font-size: 12px; }
+
+/* 项目管理 */
+.proj-form { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.proj-form input { width: 100%; min-width: 0; }
+.proj-form .full { grid-column: 1 / -1; }
+.projrow { display: grid; gap: 4px; padding: 9px 0; border-top: 1px solid var(--border); font-size: 12.5px; }
+.projrow .who { display: flex; align-items: baseline; gap: 8px; font-size: 13px; flex-wrap: wrap; }
+.projrow .who .st { font-family: var(--mono); font-size: 11px; color: var(--ink-3); }
+.projline { color: var(--ink-2); word-break: break-all; }
+.ver-input { width: 110px; padding: 3px 8px; font-size: 12px; border-radius: 6px; }
+
+/* 提示条（操作反馈） */
+.toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(8px); max-width: 80vw; background: var(--ink); color: var(--bg); font-size: 12.5px; padding: 7px 14px; border-radius: 8px; opacity: 0; pointer-events: none; transition: opacity .18s ease, transform .18s ease; z-index: 9; }
+.toast.show { opacity: .97; transform: translateX(-50%) translateY(0); }
+@media (prefers-reduced-motion: reduce) { .toast { transition: none; } }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>AI Agent Bug &amp; 回归管理看板</h1>
-  <div class="sub">MVP · FastAPI + SQLite · 按 project_id 隔离 · Agent 提交 → 开发者修复 → Agent 复测闭环</div>
-
-  <div class="card">
-    <div class="row">
-      <span class="muted">Developer Key</span>
-      <input id="devKeyInput" type="password" placeholder="dev_..." style="width:260px" />
-      <select id="projectSelect" style="min-width:220px"></select>
-      <button onclick="refreshAll()">刷新</button>
-      <span style="flex:1"></span>
-      <button class="secondary" onclick="copyMarkdownList()">复制 Markdown 清单</button>
-      <button class="primary" onclick="copyAgentPrompt()">复制 Muse 接入指令</button>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Bug 工作台</h1>
+      <span class="target">目标：<a id="targetLink" href="https://lengong.905050.xyz" target="_blank" rel="noopener">lengong.905050.xyz</a></span>
     </div>
+    <input id="devKeyInput" type="password" placeholder="dev_ 密钥" style="width:220px" />
+    <select id="projectSelect" style="max-width:320px"></select>
+    <button onclick="refreshAll()">刷新</button>
+    <button onclick="copyMarkdownList()">复制 Markdown 清单</button>
+    <button class="primary" onclick="copyAgentPrompt()">复制 Muse 接入指令</button>
+  </header>
+
+  <section class="pipeline" aria-label="Bug 流水线">
+    <div class="bar" id="pipeBar"><div class="bar-empty" id="pipeEmpty">暂无 Bug——等 Agent 提交第一条</div></div>
+    <div class="legend" id="pipeLegend" hidden></div>
+  </section>
+
+  <div class="toolbar">
+    <select id="statusFilter" onchange="loadBugs()">
+      <option value="">全部状态</option>
+      <option value="open,reopened">待修复 (open / reopened)</option>
+      <option value="open">open</option>
+      <option value="in_progress">in_progress</option>
+      <option value="pending_verify">pending_verify (待复测)</option>
+      <option value="reopened">reopened (复测打回)</option>
+      <option value="verified">verified (已通过)</option>
+      <option value="closed">closed</option>
+    </select>
+    <select id="severityFilter" onchange="loadBugs()">
+      <option value="">全部级别</option>
+      <option value="blocker">blocker</option>
+      <option value="major">major</option>
+      <option value="minor">minor</option>
+    </select>
+    <input id="searchInput" placeholder="搜索 ID / 标题 / 报错…" style="width:220px" onkeydown="if(event.key==='Enter')loadBugs()" />
+    <button onclick="loadBugs()">查询</button>
+    <span class="count-label" id="bugCountLabel"></span>
   </div>
 
-  <div class="stats" id="statsBox"></div>
+  <div class="split">
+    <section class="ledger" id="bugList" aria-label="Bug 列表"><div class="ledger-empty">填入 Developer Key 后加载</div></section>
 
-  <div class="card">
-    <div class="row" style="justify-content:space-between">
-      <div class="row">
-        <select id="statusFilter" onchange="loadBugs()">
-          <option value="">全部状态</option>
-          <option value="open,reopened">待修复 (open / reopened)</option>
-          <option value="open">open</option>
-          <option value="in_progress">in_progress</option>
-          <option value="pending_verify">pending_verify (待复测)</option>
-          <option value="reopened">reopened (复测打回)</option>
-          <option value="verified">verified (已通过)</option>
-          <option value="closed">closed</option>
-        </select>
-        <select id="severityFilter" onchange="loadBugs()">
-          <option value="">全部级别</option>
-          <option value="blocker">blocker</option>
-          <option value="major">major</option>
-          <option value="minor">minor</option>
-        </select>
-        <input id="searchInput" placeholder="搜索 ID / 标题 / 报错..." style="width:220px" onkeydown="if(event.key==='Enter')loadBugs()" />
-        <button onclick="loadBugs()">查询</button>
-      </div>
-      <span class="muted" id="bugCountLabel"></span>
-    </div>
-  </div>
-
-  <div class="grid-2">
-    <div id="bugList"></div>
-
-    <div>
-      <div class="card">
-        <h3>Agent API Keys 管理</h3>
-        <div class="row" style="margin-bottom:10px">
-          <input id="newAgentName" placeholder="如 muse-worker-3" style="flex:1" />
-          <button class="primary" onclick="createAgentKey()">生成 Key</button>
+    <aside>
+      <div class="panel">
+        <h2>项目</h2>
+        <div class="proj-form">
+          <input id="newProjectId" class="full" placeholder="项目 ID，如 lengong-905050" />
+          <input id="newProjectName" placeholder="项目名称" />
+          <input id="newProjectUrl" placeholder="目标站点 https://…" />
+          <input id="newProjectVersion" placeholder="当前版本，默认 v1.0.0" class="full" />
+          <button class="primary full" onclick="createProject()">新建项目</button>
         </div>
-        <div id="agentKeysBox" class="muted">需填入有效 Developer Key 查看/管理</div>
+        <div id="projectListBox" class="hint" style="margin-top:10px">填入 Developer Key 后可管理</div>
       </div>
 
-      <div class="card">
-        <h3>Muse 接入提示词预览</h3>
-        <pre id="promptPreview" style="max-height:280px"></pre>
+      <div class="panel">
+        <h2>Agent Keys</h2>
+        <div class="toolbar" style="margin-bottom:10px">
+          <input id="newAgentName" placeholder="新 Agent 名称，如 muse-worker-6" style="flex:1;min-width:150px" />
+          <button class="primary" onclick="createAgentKey()">生成</button>
+        </div>
+        <div id="agentKeysBox" class="hint">填入 Developer Key 后可查看与管理</div>
       </div>
-    </div>
+
+      <div class="panel">
+        <h2>Muse 接入提示词</h2>
+        <pre class="prompt-pre" id="promptPreview"></pre>
+        <div class="hint" style="margin-top:8px">整段复制发给 Muse 实例即可接入；机器可读协议见 /api/agent-guide</div>
+      </div>
+    </aside>
   </div>
 </div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
 const API = location.origin;
 let currentBugs = [];
+let currentProjects = [];
+let toastTimer = null;
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -898,49 +1073,185 @@ function authHeaders(extra = {}) {
 function saveLocal(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 function readLocal(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
 
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 1800);
+}
+
+function copyText(text, okMsg) {
+  navigator.clipboard.writeText(text).then(() => toast(okMsg), () => toast('复制失败'));
+}
+
+function shortTime(iso) { return String(iso || '').slice(0, 16).replace('T', ' '); }
+
 async function loadProjects() {
   const sel = document.getElementById('projectSelect');
   try {
     const res = await fetch(`${API}/api/projects`, { headers: authHeaders() });
     if (!res.ok) throw new Error('auth');
     const data = await res.json();
-    const projects = data.projects || [];
-    sel.innerHTML = projects.length
-      ? projects.map(p => `<option value="${esc(p.project_id)}">${esc(p.name)} (${esc(p.project_id)})</option>`).join('')
-      : `<option value="lengong-905050">lengong-905050</option>`;
+    currentProjects = data.projects || [];
+    sel.innerHTML = currentProjects.length
+      ? currentProjects.map(p => `<option value="${esc(p.project_id)}" title="${esc(p.project_id)}">${esc(p.name)} · 待修 ${p.to_fix || 0}</option>`).join('')
+      : `<option value="">（无项目）</option>`;
     const saved = readLocal('mvp_project');
-    if (saved && [...sel.options].some(o => o.value === saved)) sel.value = saved;
+    if (saved && [...sel.options].some(o => o.value === saved)) {
+      sel.value = saved;
+    } else if (currentProjects.length) {
+      sel.value = currentProjects[currentProjects.length - 1].project_id;  // 默认选最早创建的主项目
+    }
   } catch (e) {
-    sel.innerHTML = `<option value="lengong-905050">lengong-905050</option>`;
+    currentProjects = [];
+    sel.innerHTML = `<option value="">（填入 Developer Key 加载）</option>`;
   }
   sel.onchange = () => {
     saveLocal('mvp_project', sel.value);
+    updateTarget();
     Promise.all([loadBugs(), loadSummary(), loadKeys()]);
   };
+  updateTarget();
+  renderProjects();
+}
+
+function updateTarget() {
+  const sel = document.getElementById('projectSelect');
+  const p = (currentProjects || []).find(x => x.project_id === sel.value);
+  const el = document.getElementById('targetLink');
+  if (!el || !p) return;
+  el.href = p.target_url;
+  el.textContent = String(p.target_url).replace(/^https?:\/\//, '');
+}
+
+function renderProjects() {
+  const box = document.getElementById('projectListBox');
+  box.innerHTML = (currentProjects || []).map(p => `
+    <div class="projrow">
+      <div class="who"><strong>${esc(p.name)}</strong><span class="st">${esc(p.project_id)}</span></div>
+      <div class="projline"><span class="num">${p.bug_total || 0}</span> 条 Bug，待修 <span class="num ${Number(p.to_fix) > 0 ? 'warn' : ''}">${p.to_fix || 0}</span>，待复测 <span class="num">${p.pending_verify || 0}</span></div>
+      <div class="projline">目标 <a href="${esc(p.target_url)}" target="_blank" rel="noopener">${esc(String(p.target_url).replace(/^https?:\/\//, ''))}</a></div>
+      <div class="kv">
+        <input class="ver-input" id="ver-${esc(p.project_id)}" value="${esc(p.current_version || '')}" placeholder="版本" aria-label="当前版本" />
+        <button class="mini" onclick="saveVersion('${esc(p.project_id)}')">存版本</button>
+        <button class="mini" onclick="editTarget('${esc(p.project_id)}')">改目标</button>
+      </div>
+    </div>`).join('') || '<span class="hint">还没有项目——用上方表单创建第一个</span>';
+}
+
+function createProject() {
+  const pid = document.getElementById('newProjectId').value.trim();
+  const name = document.getElementById('newProjectName').value.trim();
+  const url = document.getElementById('newProjectUrl').value.trim();
+  const version = document.getElementById('newProjectVersion').value.trim();
+  if (!pid || !name || !url) { toast('项目 ID、名称、目标站点都要填'); return; }
+  fetch(`${API}/api/projects`, {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ project_id: pid, name, target_url: url, current_version: version || 'v1.0.0' })
+  }).then(async res => {
+    if (!res.ok) {
+      const detail = (await res.json().catch(() => ({}))).detail;
+      toast(detail || '创建失败：检查 Developer Key');
+      return;
+    }
+    ['newProjectId', 'newProjectName', 'newProjectUrl', 'newProjectVersion'].forEach(id => document.getElementById(id).value = '');
+    toast('项目已创建：' + pid);
+    await loadProjects();
+    document.getElementById('projectSelect').value = pid;
+    saveLocal('mvp_project', pid);
+    updateTarget();
+    await Promise.all([loadBugs(), loadSummary(), loadKeys()]);
+  });
+}
+
+async function patchProject(pid, payload) {
+  const res = await fetch(`${API}/api/projects/${encodeURIComponent(pid)}`, {
+    method: 'PATCH',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) { toast('更新失败：检查 Developer Key'); return; }
+  toast('项目已更新');
+  await refreshAll();
+}
+
+function saveVersion(pid) {
+  const input = document.getElementById('ver-' + pid);
+  if (!input || !input.value.trim()) { toast('版本号不能为空'); return; }
+  patchProject(pid, { current_version: input.value.trim() });
+}
+
+function editTarget(pid) {
+  const p = (currentProjects || []).find(x => x.project_id === pid);
+  const v = prompt('新目标站点地址：', (p && p.target_url) || 'https://');
+  if (!v || (p && v === p.target_url)) return;
+  patchProject(pid, { target_url: v.trim() });
 }
 
 async function loadSummary() {
-  const pid = document.getElementById('projectSelect').value || 'lengong-905050';
-  const box = document.getElementById('statsBox');
+  const pid = document.getElementById('projectSelect').value;
+  if (!pid) {
+    document.getElementById('pipeBar').innerHTML = '<div class="bar-empty">创建项目后，这里显示 Bug 流水线</div>';
+    document.getElementById('pipeLegend').hidden = true;
+    return;
+  }
+  const barEl = document.getElementById('pipeBar');
+  const legendEl = document.getElementById('pipeLegend');
   try {
     const res = await fetch(`${API}/api/projects/${encodeURIComponent(pid)}/summary`, { headers: authHeaders() });
     if (!res.ok) throw new Error('auth');
-    const data = await res.json();
-    const s = data.summary;
-    box.innerHTML = `
-      <div class="stat"><b>${s.to_fix}</b><span>待修复 (open+reopened)</span></div>
-      <div class="stat"><b>${s.in_progress}</b><span>修复中</span></div>
-      <div class="stat"><b>${s.pending_verify}</b><span>待复测</span></div>
-      <div class="stat"><b>${s.verified}</b><span>复测通过</span></div>
-      <div class="stat"><b>${s.closed}</b><span>已关闭</span></div>
-      <div class="stat"><b>${s.total}</b><span>总计</span></div>`;
+    const s = (await res.json()).summary;
+    const stages = [
+      { st: 'fix',    label: '待修复',   value: 'open,reopened',  count: s.to_fix },
+      { st: 'wip',    label: '修复中',   value: 'in_progress',    count: s.in_progress },
+      { st: 'verify', label: '待复测',   value: 'pending_verify', count: s.pending_verify },
+      { st: 'done',   label: '复测通过', value: 'verified',       count: s.verified },
+      { st: 'closed', label: '已关闭',   value: 'closed',         count: s.closed },
+    ];
+    const total = stages.reduce((n, x) => n + x.count, 0);
+    if (!total) {
+      barEl.innerHTML = '<div class="bar-empty">暂无 Bug——等 Agent 提交第一条</div>';
+      legendEl.hidden = true;
+      legendEl.innerHTML = '';
+      return;
+    }
+    barEl.innerHTML = stages.filter(x => x.count > 0).map(x =>
+      `<button class="seg" data-st="${x.st}" style="--w:${x.count}" title="${x.label} ${x.count}" onclick="applyFilter('${x.value}')"></button>`
+    ).join('');
+    legendEl.hidden = false;
+    legendEl.innerHTML = stages.map(x =>
+      `<button class="l-${x.st}" data-value="${x.value}" onclick="applyFilter('${x.value}')"><b>${x.count}</b> ${x.label}</button>`
+    ).join('');
+    syncLegendPressed();
   } catch (e) {
-    box.innerHTML = '';
+    barEl.innerHTML = '';
+    legendEl.hidden = true;
   }
 }
 
+function syncLegendPressed() {
+  const cur = document.getElementById('statusFilter').value;
+  document.querySelectorAll('#pipeLegend button').forEach(b =>
+    b.setAttribute('aria-pressed', b.dataset.value === cur ? 'true' : 'false'));
+}
+
+function applyFilter(value) {
+  const sel = document.getElementById('statusFilter');
+  sel.value = (sel.value === value) ? '' : value;
+  loadBugs();
+}
+
 async function loadBugs() {
-  const pid = document.getElementById('projectSelect').value || 'lengong-905050';
+  const pid = document.getElementById('projectSelect').value;
+  if (!pid) {
+    currentBugs = [];
+    document.getElementById('bugCountLabel').textContent = '';
+    document.getElementById('bugList').innerHTML = '<div class="ledger-empty">先在右侧「项目」面板创建第一个项目</div>';
+    syncLegendPressed();
+    return;
+  }
   const status = document.getElementById('statusFilter').value;
   const severity = document.getElementById('severityFilter').value;
   const q = document.getElementById('searchInput').value.trim();
@@ -955,47 +1266,62 @@ async function loadBugs() {
     if (!res.ok) throw new Error('auth');
     const data = await res.json();
     currentBugs = data.bugs || [];
-    label.textContent = `共 ${currentBugs.length} 条`;
-    list.innerHTML = currentBugs.map(renderBug).join('');
+    label.textContent = `${currentBugs.length} 条`;
+    list.innerHTML = currentBugs.length
+      ? currentBugs.map(renderBug).join('')
+      : '<div class="ledger-empty">没有匹配的 Bug——调整筛选条件，或等 Agent 上报</div>';
   } catch (e) {
     currentBugs = [];
     label.textContent = '';
-    list.innerHTML = '';
+    list.innerHTML = '<div class="ledger-empty">加载失败：请填入有效的 Developer Key</div>';
   }
+  syncLegendPressed();
 }
+
+const STATUS_CLASS = { open: 'c-open', reopened: 'c-open', in_progress: 'c-wip', pending_verify: 'c-verify', verified: 'c-done', closed: 'c-closed' };
+const SEVERITY_CLASS = { blocker: 'c-open', major: 'c-wip', minor: 'c-closed' };
 
 function renderBug(b) {
   const steps = (b.repro_steps || []).map((s, i) => `${i + 1}. ${esc(s)}`).join('\n');
   const logs = (b.logs || []).map(l => `<div class="logline">${esc(l)}</div>`).join('');
-  const shots = (b.screenshots || []).length
-    ? `<div class="shots" style="margin-top:8px">${(b.screenshots || []).map(u => `<a href="${esc(u)}" target="_blank"><img src="${esc(u)}" alt="截图" /></a>`).join('')}</div>`
-    : '';
   const hist = (b.verify_history || []).map(h =>
-    `<div class="muted">[${esc(h.at || '')}] ${esc(h.agent || '')} → ${h.passed ? '通过' : '打回'}：${esc(h.note || '')}</div>`).join('');
+    `<div class="${h.passed ? 'passed' : 'failed'}">[${esc(shortTime(h.at))}] ${esc(h.agent || '')} → ${h.passed ? '通过' : '打回'}：${esc(h.note || '')}</div>`).join('');
+  const shots = (b.screenshots || []).length
+    ? `<div class="shots">${(b.screenshots || []).map(u => `<a href="${esc(u)}" target="_blank" rel="noopener"><img src="${esc(u)}" alt="截图" loading="lazy" /></a>`).join('')}</div>`
+    : '';
+  const evd = [];
+  if (steps) evd.push(`<div><div class="cap">复现步骤</div><pre class="steps">${steps}</pre></div>`);
+  if (logs) evd.push(`<div><div class="cap">控制台 / 网络日志</div>${logs}</div>`);
+  if (hist) evd.push(`<div><div class="cap">复测历史</div><div class="hist">${hist}</div></div>`);
   return `
-  <div class="bug">
-    <h3>[${esc(b.id)}] ${esc(b.title)}</h3>
-    <div class="row" style="margin-bottom:6px">
-      <span class="badge ${esc(b.severity)}">${esc(b.severity)}</span>
-      <span class="badge ${esc(b.status)}">${esc(b.status)}</span>
-      <span class="muted">发现: ${esc(b.reporter_agent || '-')} · 命中 ${b.occurrence_count} · 打回 ${b.reopen_count} · 版本 ${esc(b.found_version || '-')}</span>
+  <article class="bug">
+    <h3><span class="bid">${esc(b.id)}</span>${esc(b.title)}</h3>
+    <div class="chips">
+      <span class="chip ${SEVERITY_CLASS[b.severity] || 'c-closed'}">${esc(b.severity)}</span>
+      <span class="chip ${STATUS_CLASS[b.status] || 'c-closed'}">${esc(b.status)}</span>
     </div>
-    ${b.description ? `<div class="detail" style="margin-bottom:6px">${esc(b.description)}</div>` : ''}
-    ${steps ? `<pre style="max-height:120px">复现步骤:
-${steps}</pre>` : ''}
-    ${b.expected ? `<div class="detail"><b>预期:</b> ${esc(b.expected)}</div>` : ''}
-    ${b.actual ? `<div class="detail"><b>实际:</b> ${esc(b.actual)}</div>` : ''}
+    <div class="meta">
+      <span>发现 <span class="num">${esc(b.reporter_agent || '-')}</span></span>
+      <span>命中 <span class="num">${b.occurrence_count}</span></span>
+      <span>打回 <span class="num ${Number(b.reopen_count) > 0 ? 'warn' : ''}">${b.reopen_count}</span></span>
+      <span>版本 <span class="num">${esc(b.found_version || '-')}</span></span>
+      <span>更新 <span class="num">${esc(shortTime(b.updated_at))}</span></span>
+    </div>
+    <div class="evidence">
+      ${b.description ? `<div class="pair"><b>描述</b>${esc(b.description)}</div>` : ''}
+      ${b.expected ? `<div class="pair"><b>预期</b>${esc(b.expected)}</div>` : ''}
+      ${b.actual ? `<div class="pair"><b>实际</b>${esc(b.actual)}</div>` : ''}
+    </div>
     ${shots}
-    ${logs ? `<div style="margin-top:6px"><span class="muted">日志:</span>${logs}</div>` : ''}
-    ${(b.fix_note || b.fixed_in_version) ? `<div class="muted" style="margin-top:8px">修复记录: 版本 ${esc(b.fixed_in_version || '-')} | ${esc(b.fix_note || '')}</div>` : ''}
-    ${b.verify_note ? `<div class="muted" style="margin-top:4px">复测记录 (${esc(b.verifier_agent || '')}): ${esc(b.verify_note)}</div>` : ''}
-    ${hist ? `<hr class="sep" /><div class="muted" style="margin-bottom:4px"><b>历史复测</b></div>${hist}` : ''}
-    <div class="row" style="margin-top:10px">
-      <button class="secondary" onclick="patchBug('${esc(b.id)}', 'in_progress')">开始修复</button>
-      <button class="success" onclick="markFixed('${esc(b.id)}')">已修复并上线（送复测）</button>
-      <button onclick="closeBug('${esc(b.id)}')">关闭</button>
+    ${(b.fix_note || b.fixed_in_version) ? `<div class="records"><div><b>修复</b>版本 <span class="num">${esc(b.fixed_in_version || '-')}</span>，${esc(b.fix_note || '')}</div></div>` : ''}
+    ${b.verify_note ? `<div class="records"><div><b>复测</b>${esc(b.verify_note)}（${esc(b.verifier_agent || '')}）</div></div>` : ''}
+    ${evd.length ? `<details class="evd"><summary>展开复现步骤、日志与复测历史</summary><div class="evd-body">${evd.join('')}</div></details>` : ''}
+    <div class="actions">
+      ${(b.status === 'open' || b.status === 'reopened') ? `<button onclick="patchBug('${esc(b.id)}', 'in_progress')">开始修复</button>` : ''}
+      ${(b.status === 'open' || b.status === 'reopened' || b.status === 'in_progress') ? `<button class="go" onclick="markFixed('${esc(b.id)}')">标记已修复上线</button>` : ''}
+      ${b.status !== 'closed' ? `<button class="ghost-danger" onclick="closeBug('${esc(b.id)}')">关闭</button>` : ''}
     </div>
-  </div>`;
+  </article>`;
 }
 
 async function patchBug(bugId, status, extra = {}) {
@@ -1004,7 +1330,8 @@ async function patchBug(bugId, status, extra = {}) {
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ status, ...extra })
   });
-  if (!res.ok) return alert('更新失败，请检查 Developer Key');
+  if (!res.ok) { toast('更新失败：检查 Developer Key'); return; }
+  toast(`${bugId} → ${status === 'fixed' ? '待复测' : status}`);
   Promise.all([loadBugs(), loadSummary()]);
 }
 
@@ -1024,7 +1351,7 @@ async function loadKeys() {
   try {
     const res = await fetch(`${API}/api/keys`, { headers: authHeaders() });
     if (!res.ok) {
-      box.textContent = '需填入有效 Developer Key 管理 Agent Key';
+      box.textContent = '填入有效 Developer Key 后可管理 Agent Key';
       updatePromptPreview(null);
       return;
     }
@@ -1032,10 +1359,13 @@ async function loadKeys() {
     const agents = (data.keys || []).filter(k => k.role === 'agent');
     box.innerHTML = agents.map(k => `
       <div class="keyrow">
-        <div><strong>${esc(k.name)}</strong> <span class="muted">(${k.is_active ? '启用' : '已停用'})</span></div>
-        <div style="font-family:var(--mono);font-size:12px;word-break:break-all;margin:3px 0">${esc(k.key_value)}</div>
-        <button class="secondary" style="padding:3px 8px;font-size:11px" onclick="toggleKey('${esc(k.id)}')">${k.is_active ? '禁用' : '启用'}</button>
-      </div>`).join('') || '<span class="muted">暂无 Agent Key</span>';
+        <div class="who"><strong>${esc(k.name)}</strong><span class="st">${k.is_active ? '启用' : '已停用'}</span></div>
+        <div class="kv ${k.is_active ? '' : 'off'}">
+          <code>${esc(k.key_value)}</code>
+          <button class="mini" onclick="copyText('${esc(k.key_value)}', 'Key 已复制')">复制</button>
+          <button class="mini ${k.is_active ? 'ghost-danger' : ''}" onclick="toggleKey('${esc(k.id)}')">${k.is_active ? '禁用' : '启用'}</button>
+        </div>
+      </div>`).join('') || '<span class="hint">暂无 Agent Key——上方输入名称后生成</span>';
     updatePromptPreview(agents[0] ? agents[0].key_value : null);
   } catch (e) {
     box.textContent = '加载失败：请检查 Developer Key';
@@ -1044,14 +1374,15 @@ async function loadKeys() {
 
 async function createAgentKey() {
   const name = document.getElementById('newAgentName').value.trim();
-  if (!name) return alert('请输入 Agent 名称');
+  if (!name) { toast('请输入 Agent 名称'); return; }
   const res = await fetch(`${API}/api/keys/agent`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ name })
   });
-  if (!res.ok) return alert('创建失败');
+  if (!res.ok) { toast('创建失败'); return; }
   document.getElementById('newAgentName').value = '';
+  toast('Agent Key 已生成');
   loadKeys();
 }
 
@@ -1064,7 +1395,8 @@ async function toggleKey(keyId) {
 }
 
 function buildAgentPrompt(sampleKey) {
-  const pid = document.getElementById('projectSelect').value || 'lengong-905050';
+  const pid = document.getElementById('projectSelect').value;
+  if (!pid) return '创建项目后，这里会生成对应项目的 Muse 接入提示词。';
   const k = sampleKey || '<你的_AGENT_KEY>';
   return `你是测试 Agent（Meta Muse），请测试项目 ${pid} 并对接 Bug 管理服务（${location.origin}）。
 
@@ -1080,15 +1412,14 @@ function updatePromptPreview(sampleKey) {
 }
 
 function copyAgentPrompt() {
-  navigator.clipboard.writeText(document.getElementById('promptPreview').textContent);
-  alert('已复制 Muse 接入指令');
+  copyText(document.getElementById('promptPreview').textContent, '已复制 Muse 接入指令');
 }
 
 function copyMarkdownList() {
-  const pid = document.getElementById('projectSelect').value || 'lengong-905050';
+  const pid = document.getElementById('projectSelect').value;
+  if (!pid) { toast('先选择一个项目'); return; }
   const lines = currentBugs.map(b => `- **[${b.id}]** (${b.severity}/${b.status}) ${b.title} — ${b.actual || b.description || ''}`);
-  navigator.clipboard.writeText(`# ${pid} Bug 清单\n\n` + lines.join('\n'));
-  alert('已复制当前 Bug 清单');
+  copyText(`# ${pid} Bug 清单\n\n` + lines.join('\n'), '已复制 Markdown 清单');
 }
 
 async function refreshAll() {

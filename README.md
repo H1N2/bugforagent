@@ -50,8 +50,9 @@ GET {base_url}/api/agent-guide?project_id=lengong-905050&agent_key=agt_xxx
 | 方法 | 路径 | 鉴权 | 说明 |
 | --- | --- | --- | --- |
 | GET | `/api/agent-guide` | 无 | Agent 接入协议（纯文本） |
-| GET | `/api/projects` | 任意 Key | 项目列表 |
+| GET | `/api/projects` | 任意 Key | 项目列表（含各项目 Bug 统计） |
 | POST | `/api/projects` | Developer | 创建项目 |
+| PATCH | `/api/projects/{id}` | Developer | 更新名称 / 目标地址 / 当前版本 |
 | GET | `/api/projects/{id}/summary` | 任意 Key | 状态统计 |
 | POST | `/api/upload` | Agent | 上传截图/附件 |
 | POST | `/api/projects/{id}/bugs` | Agent | 提交 Bug（自动去重合并） |
@@ -64,6 +65,12 @@ GET {base_url}/api/agent-guide?project_id=lengong-905050&agent_key=agt_xxx
 | PATCH | `/api/keys/{id}/toggle` | Developer | 启用/禁用 Agent Key |
 
 鉴权：请求头 `X-API-Key`（也接受 `Authorization: Bearer <key>`）。
+
+## 多项目
+
+所有数据按 `project_id` 隔离。看板右侧「项目」面板可新建项目、维护当前版本与目标地址；
+Agent 提交 Bug 时若不填 `found_version`，自动带入项目 `current_version`（版本只由开发者维护）。
+Agent Key 为全局身份，通过请求 URL 中的 `project_id` 决定写入哪个项目。
 
 ## 环境变量
 
@@ -81,6 +88,19 @@ GET {base_url}/api/agent-guide?project_id=lengong-905050&agent_key=agt_xxx
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 .venv\Scripts\python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+## 开发与测试
+
+```powershell
+# 端到端冒烟测试（提交/去重/修复/复测闭环，10 项断言）
+.venv\Scripts\python tests\smoke_test.py --base http://127.0.0.1:8000 --dev-key <DEV> --agent-key <AGT>
+
+# 注入演示数据（覆盖各状态，用于 UI 预览/演示）
+.venv\Scripts\python tests\seed_demo.py --dev-key <DEV> --agent-key <AGT> --with-screenshot
+
+# 看板截图自检（亮/暗 + 移动端宽度，需 playwright）
+.venv\Scripts\python tests\dashboard_shot.py --dev-key <DEV>
 ```
 
 ## 后续迭代方向
