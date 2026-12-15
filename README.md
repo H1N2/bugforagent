@@ -37,7 +37,7 @@ python -m venv .venv
 把看板上的"Muse 接入指令"提示词发给测试 Agent 即可；Agent 也可自行拉取完整协议：
 
 ```
-GET {base_url}/api/agent-guide?project_id=lengong-905050&agent_key=agt_xxx
+GET {base_url}/api/agent-guide?project_id=<你的项目ID>&agent_key=agt_xxx
 ```
 
 核心流程：`POST /api/upload` 上传截图 → `POST /api/projects/{id}/bugs` 提交 Bug →

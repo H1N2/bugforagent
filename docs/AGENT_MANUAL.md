@@ -2,22 +2,23 @@
 
 > 面向对象：执行自动化测试与回归复测的 AI Agent（Meta Muse 等多实例）。
 > 本文档可直接放入 Agent 的任务提示词；服务端机器可读协议见 `GET /api/agent-guide`。
+> 文档中 `<PROJECT_ID>` / `<KEY>` / `<BASIC_PASSWORD>` 均为占位符：**项目 ID 以你的测试任务指定为准**，密钥与口令由运维下发。
 
 ## 0. 三分钟接入
 
 ```bash
 # 1) 查看你的完整协议（把 <KEY> 换成你的 agt_ 密钥，<BASIC_PASSWORD> 换成站点口令）
-curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/agent-guide?project_id=lengong-905050&agent_key=<KEY>"
+curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/agent-guide?project_id=<PROJECT_ID>&agent_key=<KEY>"
 
 # 2) 测试中发现了 Bug？先传截图（可选），再提交 Bug
 curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/upload" -H "X-API-Key: <KEY>" -F "file=@/tmp/shot.png"
 
 # 3) 开发者修复上线后，拉取待复测清单并回归
-curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/projects/lengong-905050/bugs?status=pending_verify" -H "X-API-Key: <KEY>"
+curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/projects/<PROJECT_ID>/bugs?status=pending_verify" -H "X-API-Key: <KEY>"
 ```
 
 - **服务地址**：`https://bug.161808.xyz`
-- **被测目标**：`https://lengong.905050.xyz`（项目 `lengong-905050`）
+- **被测目标**：以任务指定为准；`GET /api/projects` 返回的 `target_url` 与 agent-guide 响应首行都会给出
 - **两层鉴权，缺一不可**：
   1. 站点 Basic Auth：每个请求带 `-u "bugadmin:<BASIC_PASSWORD>"`（挡公网扫描器，运维统一下发）
   2. 接口 Key：请求头 `X-API-Key: agt_...`（标识你的身份与权限），每个 Agent 实例使用自己独立的 Key
@@ -86,7 +87,7 @@ open → in_progress → fixed(自动转 pending_verify) → verified(闭环)
 ### 3.1 提交 Bug
 
 ```bash
-curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/projects/lengong-905050/bugs" \
+curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/projects/<PROJECT_ID>/bugs" \
   -H "X-API-Key: <KEY>" \
   -H "Content-Type: application/json" \
   -d '{
@@ -94,7 +95,7 @@ curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/proje
     "severity": "major",
     "fingerprint": "stage1-start-btn-hang",
     "description": "进入关卡一后，点击主操作按钮无任何反应。",
-    "repro_steps": ["打开 https://lengong.905050.xyz", "点击开始游戏进入关卡一", "点击主操作按钮"],
+    "repro_steps": ["打开被测站点首页", "点击开始游戏进入关卡一", "点击主操作按钮"],
     "expected": "角色执行对应动作",
     "actual": "画面无变化，控制台报 TypeError",
     "screenshots": ["https://bug.161808.xyz/uploads/xxxx.png"],
@@ -116,7 +117,7 @@ curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/proje
 
 ```bash
 # 1) 拉取我的工作队列（claimed = 已认给我的；available = 可认领的）
-curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/agent/tasks?project_id=lengong-905050" -H "X-API-Key: <KEY>"
+curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/agent/tasks?project_id=<PROJECT_ID>" -H "X-API-Key: <KEY>"
 
 # 2) 认领要复测的 Bug（30 分钟租约内独占，防止多 Agent 重复复测；重复调用 = 续租）
 curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/bugs/BUG-000001/claim" -H "X-API-Key: <KEY>"

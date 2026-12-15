@@ -1188,7 +1188,7 @@ details.evd[open] summary::before { content: "▾ "; font-size: 11px; }
   <header class="topbar">
     <div class="brand">
       <h1>Bug 工作台</h1>
-      <span class="target">目标：<a id="targetLink" href="https://lengong.905050.xyz" target="_blank" rel="noopener">lengong.905050.xyz</a></span>
+      <span class="target">目标：<a id="targetLink" href="#" target="_blank" rel="noopener" hidden></a><span id="targetFallback">待加载项目</span></span>
     </div>
     <input id="devKeyInput" type="password" placeholder="dev_ 密钥" style="width:220px" />
     <select id="projectSelect" style="max-width:320px"></select>
@@ -1231,7 +1231,7 @@ details.evd[open] summary::before { content: "▾ "; font-size: 11px; }
       <div class="panel">
         <h2>项目</h2>
         <div class="proj-form">
-          <input id="newProjectId" class="full" placeholder="项目 ID，如 lengong-905050" />
+          <input id="newProjectId" class="full" placeholder="项目 ID，如 my-game-001" />
           <input id="newProjectName" placeholder="项目名称" />
           <input id="newProjectUrl" placeholder="目标站点 https://…" />
           <input id="newProjectVersion" placeholder="当前版本，默认 v1.0.0" class="full" />
@@ -1325,9 +1325,17 @@ function updateTarget() {
   const sel = document.getElementById('projectSelect');
   const p = (currentProjects || []).find(x => x.project_id === sel.value);
   const el = document.getElementById('targetLink');
-  if (!el || !p) return;
-  el.href = p.target_url;
-  el.textContent = String(p.target_url).replace(/^https?:\/\//, '');
+  const ph = document.getElementById('targetFallback');
+  if (!el || !ph) return;
+  if (p) {
+    el.href = p.target_url;
+    el.textContent = String(p.target_url).replace(/^https?:\/\//, '');
+    el.hidden = false;
+    ph.hidden = true;
+  } else {
+    el.hidden = true;
+    ph.hidden = false;
+  }
 }
 
 function renderProjects() {
@@ -1603,8 +1611,10 @@ async function toggleKey(keyId) {
 function buildAgentPrompt(sampleKey) {
   const pid = document.getElementById('projectSelect').value;
   if (!pid) return '创建项目后，这里会生成对应项目的 Muse 接入提示词。';
+  const p = (currentProjects || []).find(x => x.project_id === pid);
+  const target = p ? p.target_url : '（目标站点见 agent-guide）';
   const k = sampleKey || '<你的_AGENT_KEY>';
-  return `你是测试 Agent（Meta Muse），请测试项目 ${pid} 并对接 Bug 管理服务（${location.origin}）。
+  return `你是测试 Agent（Meta Muse），请测试项目 ${pid}（目标站点：${target}）并对接 Bug 管理服务（${location.origin}）。
 
 1. 首次调用 GET ${location.origin}/api/agent-guide?project_id=${pid}&agent_key=${k} 获取完整接口规范。
 
