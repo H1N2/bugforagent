@@ -1,4 +1,4 @@
-"""冒烟测试：验证「提交 → 去重 → 修复 → 复测 → 通过/打回」闭环 + 多项目隔离，共 12 步。
+"""冒烟测试：闭环 + 多项目 + Agent 认领/队列/分页，共 17 步。
 
 前提：服务已启动。用法：
 
@@ -6,19 +6,34 @@
         --dev-key dev_xxx --agent-key agt_xxx \
         [--basic-auth user:pass] [--project lengong-905050]
 
-注意：第 11-12 步会创建名为 smoke-second 的测试项目（无法通过 API 删除，属预期残留）。
+注意：会创建 smoke-second 测试项目与 smoke-worker-2 测试 Key（预期残留）。
 仅用标准库（urllib），无第三方依赖。生产站点启用 Caddy Basic Auth 时必须传 --basic-auth。
 """
 
 import argparse
 import base64
 import json
+import time
 import urllib.error
 import urllib.request
 
 
 def call(method: str, url: str, key: str | None = None, payload=None, expect: int = 200,
          basic_auth: str | None = None):
+    """发起请求并断言状态码；网络级错误（非 HTTP 状态错误）自动重试 3 次——
+    走代理链路时偶发 TLS 抖动，重试可自愈。"""
+    last_err: Exception | None = None
+    for attempt in range(3):
+        try:
+            return _call_once(method, url, key, payload, expect, basic_auth)
+        except urllib.error.URLError as e:  # 网络层错误（DNS/TLS/连接重置），非 HTTP 状态码
+            last_err = e
+            time.sleep(1.5 * (attempt + 1))
+    raise SystemExit(f"网络错误（已重试 3 次）: {method} {url} -> {last_err}")
+
+
+def _call_once(method: str, url: str, key: str | None, payload, expect: int,
+               basic_auth: str | None):
     req = urllib.request.Request(url, method=method)
     if basic_auth:
         token = base64.b64encode(basic_auth.encode("utf-8")).decode("ascii")
@@ -84,7 +99,8 @@ def main() -> None:
     assert r2["deduplicated"] is True
     assert r2["bug"]["id"] == bug1["id"]
     assert r2["bug"]["occurrence_count"] == 2
-    print("[4] 去重合并 OK: occurrence_count =", r2["bug"]["occurrence_count"])
+    assert "hint" in r2
+    print("[4] 去重合并 OK: occurrence_count =", r2["bug"]["occurrence_count"], "| hint 已返回")
 
     # 5. 角色隔离：Agent Key 不能访问开发者接口
     call("GET", f"{base}/api/keys", key=agt, expect=403, basic_auth=auth)
@@ -162,7 +178,57 @@ def main() -> None:
     assert stat["bug_total"] == 1 and stat["to_fix"] == 1
     print("[12] 项目 PATCH + 统计 OK: smoke-second to_fix =", stat["to_fix"])
 
-    print("\n全部通过：闭环验证完成（提交 → 去重 → 修复 → 复测 → 通过/打回 → 多项目隔离）")
+    # 13. 认领机制准备：新建待复测任务 + 第二个 Agent Key + 获取自己身份
+    me = call("GET", f"{base}/api/agent/tasks", key=agt, basic_auth=auth)["agent"]
+    bug4 = call("POST", f"{base}/api/projects/{pid}/bugs", key=agt,
+                payload=dict(payload, title="认领机制测试", fingerprint="smoke-claim-test"),
+                expect=201, basic_auth=auth)["bug"]
+    call("PATCH", f"{base}/api/bugs/{bug4['id']}", key=dev, payload={"status": "fixed"}, expect=200, basic_auth=auth)
+    agt2 = call("POST", f"{base}/api/keys/agent", key=dev,
+                payload={"name": "smoke-worker-2"}, expect=201, basic_auth=auth)["key"]["key_value"]
+    print("[13] 准备 OK: bug =", bug4["id"], "| me =", me, "| agt2 = smoke-worker-2")
+
+    # 14. 认领互斥：他人租约内被拒，自己重复认领 = 续租
+    c1 = call("POST", f"{base}/api/bugs/{bug4['id']}/claim", key=agt, expect=200, basic_auth=auth)
+    assert c1["bug"]["claimed_by"] == me
+    err = call("POST", f"{base}/api/bugs/{bug4['id']}/claim", key=agt2, expect=409, basic_auth=auth)
+    assert me in err["detail"]
+    c2 = call("POST", f"{base}/api/bugs/{bug4['id']}/claim", key=agt, expect=200, basic_auth=auth)
+    assert c2["bug"]["claimed_by"] == me
+    print("[14] 认领互斥 + 续租 OK")
+
+    # 15. tasks 队列：claimed / available / 计数按 agent 区分
+    tasks = call("GET", f"{base}/api/agent/tasks?project_id={pid}", key=agt, basic_auth=auth)
+    assert tasks["counts"]["claimed_by_me"] >= 1
+    assert any(b["id"] == bug4["id"] for b in tasks["claimed"])
+    assert tasks["next_step"]
+    tasks2 = call("GET", f"{base}/api/agent/tasks?project_id={pid}", key=agt2, basic_auth=auth)
+    assert all(b["id"] != bug4["id"] for b in tasks2["claimed"])
+    print("[15] tasks 队列 OK:", tasks["counts"])
+
+    # 16. verify 归属校验 + 状态约束；复测通过后清空认领
+    call("POST", f"{base}/api/bugs/{bug4['id']}/verify", key=agt2,
+         payload={"passed": True, "verify_note": "他人认领中不应成功"}, expect=409, basic_auth=auth)
+    r = call("POST", f"{base}/api/bugs/{bug4['id']}/verify", key=agt,
+             payload={"passed": True, "verify_note": "认领人复测通过"}, expect=200, basic_auth=auth)
+    assert r["bug"]["status"] == "verified" and not r["bug"]["claimed_by"]
+    call("POST", f"{base}/api/bugs/{bug4['id']}/verify", key=agt,
+         payload={"passed": True, "verify_note": "重复回传应被拒"}, expect=409, basic_auth=auth)
+    print("[16] verify 归属校验 + 状态约束 + 认领清空 OK")
+
+    # 17. 分页 / slim / unclaimed / 复测简报
+    page = call("GET", f"{base}/api/projects/{pid}/bugs?limit=1&offset=0&slim=1", key=agt, basic_auth=auth)
+    assert page["count"] == 1 and page["total"] >= 2 and "limit" in page
+    assert "repro_steps" not in page["bugs"][0], "slim=1 仍返回全量字段"
+    call("PATCH", f"{base}/api/bugs/{bug2['id']}", key=dev, payload={"status": "fixed"}, expect=200, basic_auth=auth)
+    uncl = call("GET", f"{base}/api/projects/{pid}/bugs?unclaimed=1", key=agt, basic_auth=auth)
+    assert any(b["id"] == bug2["id"] for b in uncl["bugs"])
+    assert all(not b["claimed_by"] for b in uncl["bugs"])
+    brief = call("GET", f"{base}/api/bugs/{bug2['id']}?format=markdown", key=agt, basic_auth=auth)
+    assert "复测简报" in brief
+    print("[17] 分页/slim/unclaimed/复测简报 OK: total =", page["total"])
+
+    print("\n全部通过：闭环 + 多项目 + 认领/队列/分页（17 步）")
 
 
 if __name__ == "__main__":

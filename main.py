@@ -14,7 +14,7 @@ import re
 import secrets
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -31,6 +31,10 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_PROJECT_ID = "lengong-905050"
 MAX_VERIFY_HISTORY = 100
 MAX_MERGED_LOGS = 50
+CLAIM_LEASE_MINUTES = 30          # 复测认领租约：租约内他人不可认领/复测
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+DEFAULT_PAGE_LIMIT = 50
+MAX_PAGE_LIMIT = 200
 
 app = FastAPI(title="AI Agent Game Bug & Regression MVP", version="0.2.0")
 app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
@@ -98,6 +102,8 @@ def init_db() -> None:
                 verifier_agent TEXT NOT NULL DEFAULT '',
                 verify_note TEXT NOT NULL DEFAULT '',
                 verify_history_json TEXT NOT NULL DEFAULT '[]',
+                claimed_by TEXT NOT NULL DEFAULT '',
+                claimed_at TEXT,
                 occurrence_count INTEGER NOT NULL DEFAULT 1,
                 reopen_count INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
@@ -111,6 +117,8 @@ def init_db() -> None:
 
         # 兼容旧库自动补齐新增列
         ensure_column(conn, "bugs", "verify_history_json", "TEXT NOT NULL DEFAULT '[]'")
+        ensure_column(conn, "bugs", "claimed_by", "TEXT NOT NULL DEFAULT ''")
+        ensure_column(conn, "bugs", "claimed_at", "TEXT")
 
         # 默认项目：lengong.905050.xyz
         conn.execute(
@@ -275,11 +283,46 @@ def serialize_bug(row: sqlite3.Row) -> dict[str, Any]:
         "verifier_agent": row["verifier_agent"],
         "verify_note": row["verify_note"],
         "verify_history": json.loads(raw_hist or "[]"),
+        "claimed_by": (row["claimed_by"] or "") if "claimed_by" in row.keys() else "",
+        "claimed_at": row["claimed_at"] if "claimed_at" in row.keys() else None,
         "occurrence_count": row["occurrence_count"],
         "reopen_count": row["reopen_count"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+
+
+def serialize_bug_slim(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        "project_id": row["project_id"],
+        "title": row["title"],
+        "severity": row["severity"],
+        "status": row["status"],
+        "occurrence_count": row["occurrence_count"],
+        "reopen_count": row["reopen_count"],
+        "found_version": row["found_version"],
+        "fixed_in_version": row["fixed_in_version"],
+        "fix_note": row["fix_note"],
+        "reporter_agent": row["reporter_agent"],
+        "claimed_by": (row["claimed_by"] or "") if "claimed_by" in keys else "",
+        "claimed_at": row["claimed_at"] if "claimed_at" in keys else None,
+        "updated_at": row["updated_at"],
+    }
+
+
+def claim_is_active(claimed_at: Optional[str], now: datetime) -> bool:
+    """认领租约是否仍有效。"""
+    if not claimed_at:
+        return False
+    try:
+        claimed_dt = datetime.fromisoformat(str(claimed_at))
+    except ValueError:
+        return False
+    if claimed_dt.tzinfo is None:
+        claimed_dt = claimed_dt.replace(tzinfo=timezone.utc)
+    return (now - claimed_dt) <= timedelta(minutes=CLAIM_LEASE_MINUTES)
 
 
 def next_bug_id(conn: sqlite3.Connection) -> str:
@@ -407,12 +450,33 @@ curl -s -X POST "{base_url}/api/projects/{project_id}/bugs" \\
   }}'
 ```
 
-## 2. 拉取待回归验证任务（`status=pending_verify`）
+## 2. 拉取待回归验证任务并认领（多 Agent 防重复）
 
-当开发者修复并上线后，Bug 会进入 `pending_verify`。请定期拉取并复测：
+推荐用工作队列接口，一次拿到"已认给我的 + 可认领的"：
 
 ```bash
-curl -s "{base_url}/api/projects/{project_id}/bugs?status=pending_verify" \\
+curl -s "{base_url}/api/agent/tasks?project_id={project_id}" \\
+  -H "X-API-Key: {agent_key}"
+```
+
+也可按状态拉列表（支持 `limit`/`offset` 分页；`unclaimed=1` 只看可认领的；`slim=1` 轻量字段省上下文）：
+
+```bash
+curl -s "{base_url}/api/projects/{project_id}/bugs?status=pending_verify&unclaimed=1&limit=20" \\
+  -H "X-API-Key: {agent_key}"
+```
+
+复测前先认领（30 分钟租约内独占，防止多个 Agent 重复复测同一条；重复调用 = 续租）：
+
+```bash
+curl -s -X POST "{base_url}/api/bugs/<BUG_ID>/claim" \\
+  -H "X-API-Key: {agent_key}"
+```
+
+复测简报（复现步骤 + 修复说明 + 历史打回记录，Markdown 格式照做即可）：
+
+```bash
+curl -s "{base_url}/api/bugs/<BUG_ID>?format=markdown" \\
   -H "X-API-Key: {agent_key}"
 ```
 
@@ -433,6 +497,7 @@ curl -s -X POST "{base_url}/api/bugs/<BUG_ID>/verify" \\
 
 * `passed: true` -> 状态变为 `verified`
 * `passed: false` -> 状态变为 `reopened`，重新回到开发者待修复队列
+* 仅 `pending_verify` 状态可回传；该 Bug 被其他 Agent 租约内认领时会被 409 拒绝，先 claim 再复测
 """
 
 
@@ -579,12 +644,17 @@ async def upload_file(
     file: UploadFile = File(...),
     _: AuthPrincipal = Depends(require_agent),
 ) -> dict[str, str]:
-    ext = Path(file.filename or "shot.png").suffix.lower()
+    ext = Path(file.filename or "").suffix.lower()
     if ext not in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".txt", ".log", ".json"}:
-        ext = ".png"
+        raise HTTPException(
+            status_code=422,
+            detail=f"不支持的文件类型 '{ext or '(无后缀)'}'，允许：png / jpg / jpeg / webp / gif / txt / log / json",
+        )
+    content = await file.read()
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="文件超过 10MB 上限，请压缩后重传")
     filename = f"{uuid.uuid4().hex}{ext}"
     dest = UPLOAD_DIR / filename
-    content = await file.read()
     dest.write_bytes(content)
     rel_url = f"/uploads/{filename}"
     full_url = f"{str(request.base_url).rstrip('/')}{rel_url}"
@@ -646,7 +716,11 @@ def report_bug(
                 ),
             )
             row = conn.execute("SELECT * FROM bugs WHERE id = ?", (dup["id"],)).fetchone()
-            return {"deduplicated": True, "bug": serialize_bug(row)}
+            return {
+                "deduplicated": True,
+                "hint": f"已合并到 {dup['id']}（第 {new_count} 次命中），无需重复提交；确属新问题请更换 fingerprint",
+                "bug": serialize_bug(row),
+            }
 
         bug_id = next_bug_id(conn)
         conn.execute(
@@ -688,49 +762,83 @@ def list_bugs(
     severity: Optional[str] = Query(default=None),
     q: Optional[str] = Query(default=None),
     fmt: str = Query(default="json", alias="format"),
+    unclaimed: bool = Query(default=False, description="只看无人认领或租约已过期的待复测 Bug"),
+    slim: bool = Query(default=False, description="轻量字段，省 Agent 上下文"),
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+    offset: int = Query(default=0, ge=0),
     _: AuthPrincipal = Depends(get_principal),
 ):
-    sql = "SELECT * FROM bugs WHERE project_id = ?"
-    params: list[Any] = [project_id]
+    conditions: list[str] = []
+    params: list[Any] = []
 
-    if status:
+    if unclaimed:
+        # unclaimed=1 隐含 status=pending_verify，并排除他人租约内的认领
+        conditions.append("status = 'pending_verify'")
+        lease_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=CLAIM_LEASE_MINUTES)).isoformat()
+        conditions.append("(claimed_by = '' OR claimed_by IS NULL OR claimed_at IS NULL OR claimed_at <= ?)")
+        params.append(lease_cutoff)
+    elif status:
         statuses = [s.strip() for s in status.split(",") if s.strip()]
         if statuses:
-            placeholders = ",".join("?" for _ in statuses)
-            sql += f" AND status IN ({placeholders})"
+            conditions.append("status IN (" + ",".join("?" for _ in statuses) + ")")
             params.extend(statuses)
 
     if severity:
-        sql += " AND severity = ?"
+        conditions.append("severity = ?")
         params.append(severity.strip())
 
     if q and q.strip():
         like = f"%{q.strip()}%"
-        sql += " AND (id LIKE ? OR title LIKE ? OR description LIKE ? OR actual LIKE ?)"
+        conditions.append("(id LIKE ? OR title LIKE ? OR description LIKE ? OR actual LIKE ?)")
         params.extend([like, like, like, like])
 
-    sql += " ORDER BY CASE severity WHEN 'blocker' THEN 1 WHEN 'major' THEN 2 ELSE 3 END, updated_at DESC"
+    where = " AND ".join(conditions) if conditions else "1=1"
+    order = "ORDER BY CASE severity WHEN 'blocker' THEN 1 WHEN 'major' THEN 2 ELSE 3 END, updated_at DESC"
 
     with get_conn() as conn:
-        rows = conn.execute(sql, params).fetchall()
-
-    bugs = [serialize_bug(r) for r in rows]
+        total = conn.execute(
+            f"SELECT COUNT(*) AS cnt FROM bugs WHERE project_id = ? AND {where}",
+            [project_id, *params],
+        ).fetchone()["cnt"]
+        rows = conn.execute(
+            f"SELECT * FROM bugs WHERE project_id = ? AND {where} {order} LIMIT ? OFFSET ?",
+            [project_id, *params, limit, offset],
+        ).fetchall()
 
     if fmt.lower() == "markdown":
-        lines = [f"# 项目 `{project_id}` Bug 清单（共 {len(bugs)} 条）\n"]
+        bugs = [serialize_bug(r) for r in rows]  # markdown 导出需要完整字段
+        lines = [f"# 项目 `{project_id}` Bug 清单（第 {offset + 1}-{offset + len(bugs)} 条 / 共 {total} 条）\n"]
         lines.extend(format_bug_markdown(b) for b in bugs)
         return PlainTextResponse("\n".join(lines), media_type="text/markdown; charset=utf-8")
 
-    return {"project_id": project_id, "count": len(bugs), "bugs": bugs}
+    bugs = [serialize_bug_slim(r) if slim else serialize_bug(r) for r in rows]
+    return {
+        "project_id": project_id,
+        "count": len(bugs),
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "bugs": bugs,
+    }
 
 
 @app.get("/api/bugs/{bug_id}")
-def get_bug(bug_id: str, _: AuthPrincipal = Depends(get_principal)) -> dict[str, Any]:
+def get_bug(
+    bug_id: str,
+    fmt: str = Query(default="json", alias="format"),
+    _: AuthPrincipal = Depends(get_principal),
+):
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM bugs WHERE id = ?", (bug_id,)).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Bug not found")
-        return {"bug": serialize_bug(row)}
+    if not row:
+        raise HTTPException(status_code=404, detail="Bug not found")
+    if fmt.lower() == "markdown":
+        header = (
+            f"# 复测简报 {bug_id}\n\n"
+            "按以下复现步骤重放，完成后 POST /api/bugs/{id}/verify 回传 passed: true/false。\n\n"
+        )
+        return PlainTextResponse(header + format_bug_markdown(serialize_bug(row)), media_type="text/markdown; charset=utf-8")
+    return {"bug": serialize_bug(row)}
 
 
 @app.patch("/api/bugs/{bug_id}")
@@ -748,6 +856,8 @@ def update_bug(
         # 开发者标记 fixed（已修复上线）后，自动流转为 pending_verify 等待 AI Agent 复测
         if next_status == "fixed":
             next_status = "pending_verify"
+        # 状态由开发者变更（离开或进入 pending_verify）都视为新任务，清空上一轮认领
+        conn.execute("UPDATE bugs SET claimed_by = '', claimed_at = NULL WHERE id = ?", (bug_id,))
 
         fixed_ver = payload.fixed_in_version if payload.fixed_in_version is not None else row["fixed_in_version"]
         fix_note = payload.fix_note if payload.fix_note is not None else row["fix_note"]
@@ -765,16 +875,55 @@ def update_bug(
     return {"bug": serialize_bug(updated)}
 
 
+@app.post("/api/bugs/{bug_id}/claim")
+def claim_bug(bug_id: str, agent: AuthPrincipal = Depends(require_agent)) -> dict[str, Any]:
+    """认领待复测任务：租约内独占，防止多个 Agent 重复复测同一条；重复调用 = 续租。"""
+    now = datetime.now(timezone.utc)
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM bugs WHERE id = ?", (bug_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Bug not found")
+        if row["status"] != "pending_verify":
+            raise HTTPException(
+                status_code=409,
+                detail=f"仅 pending_verify 状态可认领，当前为 {row['status']}",
+            )
+        claimed_by = (row["claimed_by"] or "") if "claimed_by" in row.keys() else ""
+        if claimed_by and claimed_by != agent.name and claim_is_active(row["claimed_at"], now):
+            raise HTTPException(
+                status_code=409,
+                detail=f"已被 {claimed_by} 认领（租约 {CLAIM_LEASE_MINUTES} 分钟内），请先处理其他任务",
+            )
+        conn.execute(
+            "UPDATE bugs SET claimed_by = ?, claimed_at = ?, updated_at = ? WHERE id = ?",
+            (agent.name, now_iso(), now_iso(), bug_id),
+        )
+        updated = conn.execute("SELECT * FROM bugs WHERE id = ?", (bug_id,)).fetchone()
+    return {"bug": serialize_bug(updated)}
+
+
 @app.post("/api/bugs/{bug_id}/verify")
 def verify_bug(
     bug_id: str,
     payload: BugVerify,
     agent: AuthPrincipal = Depends(require_agent),
 ) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM bugs WHERE id = ?", (bug_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Bug not found")
+        if row["status"] != "pending_verify":
+            raise HTTPException(
+                status_code=409,
+                detail=f"仅 pending_verify 状态可回传复测结论，当前为 {row['status']}；如需重新复测请开发者先标记 fixed",
+            )
+        claimed_by = (row["claimed_by"] or "") if "claimed_by" in row.keys() else ""
+        if claimed_by and claimed_by != agent.name and claim_is_active(row["claimed_at"], now):
+            raise HTTPException(
+                status_code=409,
+                detail=f"该 Bug 已被 {claimed_by} 认领（租约内），请先 POST /api/bugs/{bug_id}/claim 认领再复测",
+            )
 
         ts = now_iso()
         existing_shots = json.loads(row["screenshots_json"] or "[]")
@@ -803,6 +952,7 @@ def verify_bug(
             UPDATE bugs
             SET status = ?, verifier_agent = ?, verify_note = ?,
                 screenshots_json = ?, verify_history_json = ?,
+                claimed_by = '', claimed_at = NULL,
                 reopen_count = ?, updated_at = ?
             WHERE id = ?
             """,
@@ -819,6 +969,61 @@ def verify_bug(
         )
         updated = conn.execute("SELECT * FROM bugs WHERE id = ?", (bug_id,)).fetchone()
     return {"bug": serialize_bug(updated)}
+
+
+# ==================== Agent 任务队列 ====================
+
+@app.get("/api/agent/tasks")
+def agent_tasks(
+    agent: AuthPrincipal = Depends(require_agent),
+    project_id: Optional[str] = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=MAX_PAGE_LIMIT),
+) -> dict[str, Any]:
+    """Agent 一次调用拿到自己的复测工作队列：已认领的 + 可认领的。"""
+    lease_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=CLAIM_LEASE_MINUTES)).isoformat()
+    free_cond = "(claimed_by = '' OR claimed_by IS NULL OR claimed_at IS NULL OR claimed_at <= :cutoff)"
+    scope = "FROM bugs WHERE status = 'pending_verify'"
+    params: dict[str, Any] = {}
+    if project_id:
+        scope += " AND project_id = :pid"
+        params["pid"] = project_id
+
+    with get_conn() as conn:
+        if project_id:
+            proj = conn.execute("SELECT project_id FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+            if not proj:
+                raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+        claimed = conn.execute(
+            f"SELECT * {scope} AND claimed_by = :agent ORDER BY claimed_at DESC LIMIT :limit",
+            {**params, "agent": agent.name, "limit": limit},
+        ).fetchall()
+        available = conn.execute(
+            f"SELECT * {scope} AND {free_cond} ORDER BY updated_at DESC LIMIT :limit",
+            {**params, "cutoff": lease_cutoff, "limit": limit},
+        ).fetchall()
+        cnt_total = conn.execute(f"SELECT COUNT(*) AS c {scope}", params).fetchone()["c"]
+        cnt_mine = conn.execute(
+            f"SELECT COUNT(*) AS c {scope} AND claimed_by = :agent",
+            {**params, "agent": agent.name},
+        ).fetchone()["c"]
+        cnt_avail = conn.execute(
+            f"SELECT COUNT(*) AS c {scope} AND {free_cond}",
+            {**params, "cutoff": lease_cutoff},
+        ).fetchone()["c"]
+
+    return {
+        "agent": agent.name,
+        "project_id": project_id,
+        "lease_minutes": CLAIM_LEASE_MINUTES,
+        "counts": {"pending_verify": cnt_total, "claimed_by_me": cnt_mine, "available": cnt_avail},
+        "claimed": [serialize_bug(r) for r in claimed],
+        "available": [serialize_bug_slim(r) for r in available],
+        "next_step": (
+            "对 available 中的 Bug：POST /api/bugs/{id}/claim 认领 → "
+            "GET /api/bugs/{id}?format=markdown 看复测简报 → 按步骤重放 → "
+            "POST /api/bugs/{id}/verify 回传结论。"
+        ),
+    }
 
 
 # ==================== 单页开发者看板 ====================
@@ -1299,6 +1504,7 @@ function renderBug(b) {
     <div class="chips">
       <span class="chip ${SEVERITY_CLASS[b.severity] || 'c-closed'}">${esc(b.severity)}</span>
       <span class="chip ${STATUS_CLASS[b.status] || 'c-closed'}">${esc(b.status)}</span>
+      ${b.claimed_by ? `<span class="chip ${STATUS_CLASS[b.status] || 'c-closed'}" title="认领时间 ${esc(b.claimed_at || '')}">复测中 · ${esc(b.claimed_by)}</span>` : ''}
     </div>
     <div class="meta">
       <span>发现 <span class="num">${esc(b.reporter_agent || '-')}</span></span>

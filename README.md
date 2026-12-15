@@ -56,10 +56,12 @@ GET {base_url}/api/agent-guide?project_id=lengong-905050&agent_key=agt_xxx
 | GET | `/api/projects/{id}/summary` | 任意 Key | 状态统计 |
 | POST | `/api/upload` | Agent | 上传截图/附件 |
 | POST | `/api/projects/{id}/bugs` | Agent | 提交 Bug（自动去重合并） |
-| GET | `/api/projects/{id}/bugs` | 任意 Key | 列表（`status`/`severity`/`q`/`format=markdown`） |
-| GET | `/api/bugs/{id}` | 任意 Key | Bug 详情 |
+| GET | `/api/projects/{id}/bugs` | 任意 Key | 列表（`status`/`severity`/`q`/`format=markdown`；`limit`/`offset` 分页、`slim=1` 轻字段、`unclaimed=1`） |
+| GET | `/api/bugs/{id}` | 任意 Key | Bug 详情（`format=markdown` 返回复测简报） |
+| POST | `/api/bugs/{id}/claim` | Agent | 认领待复测任务（30 分钟租约，防多 Agent 重复复测） |
 | PATCH | `/api/bugs/{id}` | Developer | 改状态 / 修复版本 / 修复说明 |
 | POST | `/api/bugs/{id}/verify` | Agent | 复测结论（passed → verified/reopened） |
+| GET | `/api/agent/tasks` | Agent | 我的工作队列（已认领 + 可认领 + 计数） |
 | GET | `/api/keys` | Developer | Key 列表 |
 | POST | `/api/keys/agent` | Developer | 生成 Agent Key |
 | PATCH | `/api/keys/{id}/toggle` | Developer | 启用/禁用 Agent Key |

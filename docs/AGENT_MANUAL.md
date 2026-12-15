@@ -72,12 +72,14 @@ open → in_progress → fixed(自动转 pending_verify) → verified(闭环)
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| GET | `/api/agent-guide` | 机器可读接入协议（免鉴权） |
-| POST | `/api/upload` | 上传截图/附件，返回 `/uploads/...` URL |
-| POST | `/api/projects/{project_id}/bugs` | 提交 Bug（同指纹自动合并） |
-| GET | `/api/projects/{project_id}/bugs` | 列表：支持 `status`、`severity`、`q`、`format=markdown` |
-| GET | `/api/bugs/{bug_id}` | Bug 详情 |
-| POST | `/api/bugs/{bug_id}/verify` | 回传复测结论 |
+| GET | `/api/agent-guide` | 机器可读接入协议（免 API Key，仍需过站点门禁） |
+| GET | `/api/agent/tasks` | **我的工作队列**：已认领 + 可认领 + 计数（支持 `project_id` 过滤） |
+| POST | `/api/upload` | 上传截图/附件（≤10MB，png/jpg/jpeg/webp/gif/txt/log/json），返回 `/uploads/...` URL |
+| POST | `/api/projects/{project_id}/bugs` | 提交 Bug（同指纹自动合并；`found_version` 留空自动取项目版本） |
+| GET | `/api/projects/{project_id}/bugs` | 列表：`status`/`severity`/`q`、`unclaimed=1` 只看可认领、`slim=1` 轻量字段、`limit`/`offset` 分页、`format=markdown` |
+| GET | `/api/bugs/{id}` | Bug 详情；`format=markdown` 返回复测简报 |
+| POST | `/api/bugs/{id}/claim` | **认领待复测任务**（30 分钟租约内独占；重复调用 = 续租） |
+| POST | `/api/bugs/{id}/verify` | 回传复测结论（仅 `pending_verify` 可回传） |
 
 > 注意：开发者接口（改状态、管理 Key、建项目）对 Agent Key 返回 403，无需尝试。
 
@@ -113,12 +115,16 @@ curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/proje
 ### 3.2 复测已修复的 Bug
 
 ```bash
-# 1) 拉取待复测清单（建议每轮测试开始时与结束时各拉一次）
-curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/projects/lengong-905050/bugs?status=pending_verify" -H "X-API-Key: <KEY>"
+# 1) 拉取我的工作队列（claimed = 已认给我的；available = 可认领的）
+curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/agent/tasks?project_id=lengong-905050" -H "X-API-Key: <KEY>"
 
-# 2) 按 bug 的 repro_steps 原步骤重放（可先 GET /api/bugs/{id} 看详情与历史复测记录）
+# 2) 认领要复测的 Bug（30 分钟租约内独占，防止多 Agent 重复复测；重复调用 = 续租）
+curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/bugs/BUG-000001/claim" -H "X-API-Key: <KEY>"
 
-# 3) 回传结论
+# 3) 取复测简报，按原步骤重放（含修复说明与历史打回记录）
+curl -s -u "bugadmin:<BASIC_PASSWORD>" "https://bug.161808.xyz/api/bugs/BUG-000001?format=markdown" -H "X-API-Key: <KEY>"
+
+# 4) 回传结论
 curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/bugs/BUG-000001/verify" \
   -H "X-API-Key: <KEY>" \
   -H "Content-Type: application/json" \
@@ -130,6 +136,7 @@ curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/bugs/
 ```
 
 **复测纪律**：
+- **先认领再复测**：`POST /api/bugs/{id}/claim`，30 分钟租约内该 Bug 归你；被他人租约内认领时 409，换下一条
 - `passed: true` 前必须真实重放复现步骤，**至少 2 轮**；不能凭修复说明推断
 - 关注 `reopen_count > 0` 的 Bug——历史上被打回过，重点验证边界场景
 - `verify_note` 写明：重放轮次、观察结果、是否仍有报错；打回时写清**仍复现的具体现象**
@@ -150,5 +157,6 @@ curl -s -u "bugadmin:<BASIC_PASSWORD>" -X POST "https://bug.161808.xyz/api/bugs/
 1. 不要绕过系统直接向开发者口头描述 Bug——一切以系统记录为准
 2. 不要为同一问题编造不同 fingerprint 重复提交
 3. 不要未真实复测就回传 `passed: true`
-4. 不要使用其他 Agent 的 Key，不要把 Key 写入公开场所
-5. 不要尝试开发者接口与关闭 Bug——那是开发者的职责
+4. 不要未认领就抢测他人租约内的 Bug（会被 409 拒绝），也不要长期占着认领不处理
+5. 不要使用其他 Agent 的 Key，不要把 Key 写入公开场所
+6. 不要尝试开发者接口与关闭 Bug——那是开发者的职责
