@@ -1286,12 +1286,12 @@ function authHeaders(extra = {}) {
 function saveLocal(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 function readLocal(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
 
-function toast(msg) {
+function toast(msg, ms = 1800) {
   const t = document.getElementById('toast');
-  t.textContent = msg;
+  t.textContent = typeof msg === 'string' ? msg : JSON.stringify(msg);
   t.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 1800);
+  toastTimer = setTimeout(() => t.classList.remove('show'), ms);
 }
 
 function copyText(text, okMsg) {
@@ -1615,12 +1615,12 @@ function authHeaders(extra = {}) {
 function saveLocal(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 function readLocal(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
 
-function toast(msg) {
+function toast(msg, ms = 1800) {
   const t = document.getElementById('toast');
-  t.textContent = msg;
+  t.textContent = typeof msg === 'string' ? msg : JSON.stringify(msg);
   t.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 1800);
+  toastTimer = setTimeout(() => t.classList.remove('show'), ms);
 }
 
 function copyText(text, okMsg) {
@@ -1674,14 +1674,29 @@ function createProject() {
   const url = document.getElementById('newProjectUrl').value.trim();
   const version = document.getElementById('newProjectVersion').value.trim();
   if (!pid || !name || !url) { toast('项目 ID、名称、目标站点都要填'); return; }
+  if (!/^[a-zA-Z0-9_-]{2,64}$/.test(pid)) {
+    toast('项目 ID 只能是 2-64 位字母、数字、下划线或连字符（不能用中文/空格/点号）；中文名请填在「项目名称」栏', 5000);
+    return;
+  }
   fetch(`${API}/api/projects`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ project_id: pid, name, target_url: url, current_version: version || 'v1.0.0' })
   }).then(async res => {
     if (!res.ok) {
-      const detail = (await res.json().catch(() => ({}))).detail;
-      toast(detail || '创建失败：检查 Developer Key');
+      let msg = '创建失败：检查 Developer Key';
+      try {
+        const data = await res.json();
+        const d = data.detail;
+        if (typeof d === 'string') {
+          msg = d;
+        } else if (Array.isArray(d)) {
+          msg = '字段校验失败：' + d.map(e => `${(e.loc || []).slice(-1)[0] || ''} ${e.msg || ''}`.trim()).join('；');
+        } else if (d && typeof d === 'object') {
+          msg = JSON.stringify(d);
+        }
+      } catch (e) {}
+      toast(msg, 5000);
       return;
     }
     ['newProjectId', 'newProjectName', 'newProjectUrl', 'newProjectVersion'].forEach(id => document.getElementById(id).value = '');
